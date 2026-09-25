@@ -1,17 +1,18 @@
 pkgname=sinwm
-pkgver=1.2.0
+pkgver=2.0.0
 pkgrel=1
 pkgdesc="Sin Window Manager"
 arch=('x86_64')
 url="https://github.com/porsager/sinwm"
-depends=('libxcb' 'xcb-util-wm' 'xcb-util-image' 'libpng')
-source=("sinwm.c")
-md5sums=('SKIP')
+depends=('libxcb' 'libpng')
+makedepends=('pkgconf')
+source=("sinwm.c" "Makefile")
+sha256sums=('SKIP' 'SKIP')
 
 build() {
-  gcc -o "$pkgname" "$srcdir/$pkgname.c" -lxcb -lxcb-xinput -lxcb-icccm -lxcb-randr -lxcb-image -lxcb-xinerama -lpng
+  make
 }
 
 package() {
-  install -Dm755 "$pkgname" "$pkgdir/usr/bin/$pkgname"
+  make PREFIX=/usr DESTDIR="$pkgdir" install
 }

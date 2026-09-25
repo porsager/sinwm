@@ -1,1615 +1,1376 @@
 #include <xcb/xcb.h>
 #include <xcb/randr.h>
-#include <xcb/xinerama.h>
-#include <xcb/xcb_icccm.h>
 #include <xcb/xinput.h>
+#include <xcb/xfixes.h>
+#include <xcb/dpms.h>
+#include <errno.h>
+#include <poll.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
-#include <sys/stat.h>
-#include <sys/time.h>
+#include <sys/inotify.h>
 #include <png.h>
 
-#define MAX_WINDOWS 128
+#define MAX_CLIENTS 128
 #define MAX_MONITORS 32
-#define OUTPUT_NAME_MAX 64
+#define MAX_PORTS 4
+#define NAME_LEN 64
 
-static xcb_atom_t
-    atom_net_wm_state
-  , atom_net_wm_state_above
-  , atom_net_wm_state_fullscreen
-  , atom_net_supported
-  , atom_net_supporting_wm_check
-  , atom_net_active_window
-  , atom_net_wm_window_type
-  , atom_net_wm_window_type_dock
-  , atom_net_close_window
-  , atom_net_wm_window_type_splash
-  , atom_net_wm_fullscreen_monitors
-  , atom_net_wm_name
-  , atom_utf8_string
-  , atom_wm_name
-  , atom_wm_class
-  , atom_wm_protocols
-  , atom_wm_delete_window
-  , atom_coordinate_transformation_matrix
-  , atom_float;
+#define LOG(...) do { fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); fflush(stderr); } while (0)
 
-static xcb_pixmap_t pixmap = XCB_PIXMAP_NONE;
-static xcb_window_t always_on_top_windows[MAX_WINDOWS];
-static xcb_window_t wm_support_window = XCB_WINDOW_NONE;
-static int always_on_top_count = 0;
-static const float m0[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
-static const float m90[9] = { 0, -1, 1, 1, 0, 0, 0, 0, 1 };
-static const float m180[9] = { -1, 0, 1, 0, -1, 1, 0, 0, 1 };
-static const float m270[9] = { 0, 1, 0, -1, 0, 1, 0, 0, 1 };
+enum {
+  NET_SUPPORTING_WM_CHECK,
+  NET_WM_STATE,
+  NET_WM_STATE_ABOVE,
+  NET_WM_STATE_FULLSCREEN,
+  NET_ACTIVE_WINDOW,
+  NET_CLIENT_LIST,
+  NET_CLOSE_WINDOW,
+  NET_WM_NAME,
+  NET_WM_WINDOW_TYPE,
+  NET_WM_WINDOW_TYPE_DOCK,
+  NET_WM_WINDOW_TYPE_SPLASH,
+  NET_WM_FULLSCREEN_MONITORS,
+  NET_SUPPORTED,
+  UTF8_STRING,
+  WM_NAME,
+  WM_CLASS,
+  WM_STATE,
+  WM_PROTOCOLS,
+  WM_DELETE_WINDOW,
+  XROOTPMAP_ID,
+  ESETROOT_PMAP_ID,
+  SINWM_RESTORE_GEOMETRY,
+  COORDINATE_TRANSFORMATION_MATRIX,
+  FLOAT,
+  ATOM_COUNT
+};
+
+static const char *atom_names[ATOM_COUNT] = {
+  "_NET_SUPPORTING_WM_CHECK",
+  "_NET_WM_STATE",
+  "_NET_WM_STATE_ABOVE",
+  "_NET_WM_STATE_FULLSCREEN",
+  "_NET_ACTIVE_WINDOW",
+  "_NET_CLIENT_LIST",
+  "_NET_CLOSE_WINDOW",
+  "_NET_WM_NAME",
+  "_NET_WM_WINDOW_TYPE",
+  "_NET_WM_WINDOW_TYPE_DOCK",
+  "_NET_WM_WINDOW_TYPE_SPLASH",
+  "_NET_WM_FULLSCREEN_MONITORS",
+  "_NET_SUPPORTED",
+  "UTF8_STRING",
+  "WM_NAME",
+  "WM_CLASS",
+  "WM_STATE",
+  "WM_PROTOCOLS",
+  "WM_DELETE_WINDOW",
+  "_XROOTPMAP_ID",
+  "ESETROOT_PMAP_ID",
+  "_SINWM_RESTORE_GEOMETRY",
+  "Coordinate Transformation Matrix",
+  "FLOAT"
+};
 
 typedef struct {
-  xcb_window_t window;
-  xcb_rectangle_t original_geometry;
-  char monitor_output_names[4][OUTPUT_NAME_MAX];
-  int has_monitors;
-  int is_general_fullscreen;
-  int is_monitor_fullscreen;
-} fullscreen_window_t;
-
-static fullscreen_window_t fs_windows[MAX_WINDOWS];
-static int fullscreen_count = 0;
-static xcb_window_t active_window = XCB_WINDOW_NONE;
-
-typedef struct {
+  char ports[MAX_PORTS][NAME_LEN];
+  int port_count;
   xcb_randr_crtc_t crtc;
-  xcb_randr_output_t output;
-  char output_name[OUTPUT_NAME_MAX];
+  int automatic;
   int x;
   int y;
   int width;
   int height;
   int rotation;
+  int primary;
 } monitor_t;
+
+typedef struct {
+  xcb_window_t window;
+  int mapped;
+  int dock;
+  int splash;
+  int above;
+  int fullscreen;
+  int span_all;
+  int has_monitors;
+  int32_t monitor_refs[4];
+  char monitor_ports[4][NAME_LEN];
+  xcb_rectangle_t restore;
+  unsigned focus_order;
+} client_t;
+
+static xcb_connection_t *conn;
+static xcb_screen_t *screen;
+static xcb_window_t root;
+static xcb_atom_t atoms[ATOM_COUNT];
+static xcb_window_t support_window = XCB_WINDOW_NONE;
+static uint8_t randr_event_base;
+static uint8_t xinput_opcode;
+static int has_xi2 = 0;
+
+static client_t clients[MAX_CLIENTS];
+static int client_count = 0;
+static unsigned focus_counter = 0;
+static xcb_window_t active_window = XCB_WINDOW_NONE;
 
 static monitor_t monitors[MAX_MONITORS];
 static int monitor_count = 0;
-
-static int ewmh_index_to_monitor[MAX_MONITORS];
-static int ewmh_index_count = 0;
-
 static monitor_t previous_monitors[MAX_MONITORS];
-static int previous_monitor_count = 0;
-static int previous_total_width = 0;
-static int previous_total_height = 0;
+static int previous_monitor_count = -1;
+static int desktop_width = 0, desktop_height = 0;
 
-static int total_width = 0, total_height = 0;
-static int real_total_width = 0, real_total_height = 0;
+static xcb_pixmap_t wallpaper_pixmap = XCB_PIXMAP_NONE;
+static xcb_pixmap_t root_pixmap = XCB_PIXMAP_NONE;
+static int wallpaper_width = 0, wallpaper_height = 0;
+static char wallpaper_path[1024];
+static char wallpaper_dir[1024];
+static const char *wallpaper_file = NULL;
+static int wallpaper_fd = -1;
+static long long pack_at = -1;
+static monitor_t settled[MAX_MONITORS];
+static int settled_count = 0;
 
-static xcb_window_t focus_stack[MAX_WINDOWS];
-static int focus_stack_top = -1;
+static const float m0[9]   = {  1,  0, 0,   0,  1, 0,  0, 0, 1 };
+static const float m90[9]  = {  0, -1, 1,   1,  0, 0,  0, 0, 1 };
+static const float m180[9] = { -1,  0, 1,   0, -1, 1,  0, 0, 1 };
+static const float m270[9] = {  0,  1, 0,  -1,  0, 1,  0, 0, 1 };
 
-static int wallpaper_width = 0;
-static int wallpaper_height = 0;
-
-static xcb_pixmap_t load_wallpaper(xcb_connection_t *conn, xcb_screen_t *screen, const char *path) {
-  FILE *fp = fopen(path, "rb");
-  if (!fp)
-    return XCB_PIXMAP_NONE;
-
-  png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
-  if (!png) {
-    fclose(fp);
-    return XCB_PIXMAP_NONE;
-  }
-
-  png_infop info = png_create_info_struct(png);
-  if (!info) {
-    png_destroy_read_struct(&png, NULL, NULL);
-    fclose(fp);
-    return XCB_PIXMAP_NONE;
-  }
-
-  if (setjmp(png_jmpbuf(png))) {
-    png_destroy_read_struct(&png, &info, NULL);
-    fclose(fp);
-    return XCB_PIXMAP_NONE;
-  }
-
-  png_init_io(png, fp);
-  png_read_info(png, info);
-
-  wallpaper_width      = png_get_image_width(png, info);
-  wallpaper_height     = png_get_image_height(png, info);
-  png_byte color_type  = png_get_color_type(png, info);
-  png_byte bit_depth   = png_get_bit_depth(png, info);
-
-  if (bit_depth == 16) png_set_strip_16(png);
-  if (color_type == PNG_COLOR_TYPE_PALETTE) png_set_palette_to_rgb(png);
-  if (color_type == PNG_COLOR_TYPE_GRAY && bit_depth < 8) png_set_expand_gray_1_2_4_to_8(png);
-  if (png_get_valid(png, info, PNG_INFO_tRNS)) png_set_tRNS_to_alpha(png);
-  if (color_type == PNG_COLOR_TYPE_RGB || color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_PALETTE) png_set_filler(png, 0xFF, PNG_FILLER_AFTER);
-  if (color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_GRAY_ALPHA) png_set_gray_to_rgb(png);
-
-  png_read_update_info(png, info);
-
-  png_bytep *row_pointers = malloc(sizeof(png_bytep) * wallpaper_height);
-  for(int y = 0; y < wallpaper_height; y++)
-    row_pointers[y] = malloc(png_get_rowbytes(png, info));
-
-  png_read_image(png, row_pointers);
-  fclose(fp);
-  png_destroy_read_struct(&png, &info, NULL);
-
-  if (pixmap != XCB_PIXMAP_NONE)
-    xcb_free_pixmap(conn, pixmap);
-
-  pixmap = xcb_generate_id(conn);
-  xcb_create_pixmap(conn, screen->root_depth, pixmap, screen->root, wallpaper_width, wallpaper_height);
-
-  xcb_gcontext_t gc = xcb_generate_id(conn);
-  uint32_t mask_gc = XCB_GC_FOREGROUND | XCB_GC_BACKGROUND;
-  uint32_t values_gc[] = { screen->black_pixel, screen->white_pixel };
-  xcb_create_gc(conn, gc, screen->root, mask_gc, values_gc);
-
-  uint32_t *image_data = malloc(sizeof(uint32_t) * wallpaper_width * wallpaper_height);
-  for(int y = 0; y < wallpaper_height; y++) {
-    png_bytep row = row_pointers[y];
-    for(int x = 0; x < wallpaper_width; x++) {
-      png_bytep px = &(row[x * 4]);
-
-      uint32_t pixel = (0xFF << 24) | (px[0] << 16) | (px[1] << 8) | px[2];
-      image_data[y * wallpaper_width + x] = pixel;
-    }
-  }
-
-  int stride = wallpaper_width * 4;
-  xcb_put_image(conn, XCB_IMAGE_FORMAT_Z_PIXMAP, pixmap, gc, wallpaper_width, wallpaper_height, 0, 0, 0, screen->root_depth, stride * wallpaper_height, (const uint8_t *)image_data);
-
-  xcb_free_gc(conn, gc);
-  xcb_flush(conn);
-  free(image_data);
-  for(int y = 0; y < wallpaper_height; y++)
-    free(row_pointers[y]);
-  free(row_pointers);
-
-  return pixmap;
+static xcb_get_property_reply_t *get_property(xcb_window_t w, xcb_atom_t property, xcb_atom_t type, uint32_t length) {
+  return xcb_get_property_reply(conn, xcb_get_property(conn, 0, w, property, type, 0, length), NULL);
 }
 
-static void set_wallpaper(xcb_connection_t *conn, xcb_screen_t *screen) {
-  if (pixmap == XCB_PIXMAP_NONE)
+static int has_atom(xcb_window_t w, xcb_atom_t property, xcb_atom_t value) {
+  xcb_get_property_reply_t *r = get_property(w, property, XCB_ATOM_ATOM, 64);
+  if (!r)
+    return 0;
+
+  int found = 0;
+  if (r->format == 32) {
+    xcb_atom_t *list = xcb_get_property_value(r);
+    for (uint32_t i = 0; i < r->value_len && !found; i++)
+      found = list[i] == value;
+  }
+  free(r);
+  return found;
+}
+
+static void set_state_atom(xcb_window_t w, xcb_atom_t value, int on) {
+  xcb_get_property_reply_t *r = get_property(w, atoms[NET_WM_STATE], XCB_ATOM_ATOM, 32);
+  xcb_atom_t list[33];
+  uint32_t n = 0;
+  int present = 0;
+
+  if (r && r->format == 32) {
+    xcb_atom_t *current = xcb_get_property_value(r);
+    for (uint32_t i = 0; i < r->value_len && i < 32; i++) {
+      if (current[i] == value)
+        present = 1;
+      else
+        list[n++] = current[i];
+    }
+  }
+  free(r);
+
+  if (present == on)
     return;
+  if (on)
+    list[n++] = value;
 
-  xcb_gcontext_t gc = xcb_generate_id(conn);
-  uint32_t mask_gc = XCB_GC_FOREGROUND | XCB_GC_BACKGROUND;
-  uint32_t values_gc[] = { screen->black_pixel, screen->white_pixel };
-  xcb_create_gc(conn, gc, screen->root, mask_gc, values_gc);
-
-  for (int i = 0; i < monitor_count; i++) {
-    int x = monitors[i].x + (monitors[i].width - wallpaper_width) / 2;
-    int y = monitors[i].y + (monitors[i].height - wallpaper_height) / 2;
-    if (x < monitors[i].x)
-      x = monitors[i].x;
-    if (y < monitors[i].y)
-      y = monitors[i].y;
-
-    xcb_copy_area(conn, pixmap, screen->root, gc, 0, 0, x, y, wallpaper_width, wallpaper_height);
-  }
-
-  xcb_free_gc(conn, gc);
+  if (n == 0)
+    xcb_delete_property(conn, w, atoms[NET_WM_STATE]);
+  else
+    xcb_change_property(conn, XCB_PROP_MODE_REPLACE, w, atoms[NET_WM_STATE], XCB_ATOM_ATOM, 32, n, list);
 }
 
-static xcb_cursor_t create_blank_cursor(xcb_connection_t *conn, xcb_screen_t *screen) {
-  xcb_pixmap_t pixmap = xcb_generate_id(conn);
-  xcb_cursor_t cursor = xcb_generate_id(conn);
-  xcb_gcontext_t gc = xcb_generate_id(conn);
-
-  xcb_create_pixmap(conn, 1, pixmap, screen->root, 1, 1);
-
-  xcb_create_gc(conn, gc, pixmap, 0, NULL);
-
-  uint32_t foreground = 0;
-  xcb_change_gc(conn, gc, XCB_GC_FOREGROUND, &foreground);
-  xcb_poly_fill_rectangle(conn, pixmap, gc, 1, &(xcb_rectangle_t){0, 0, 1, 1});
-
-  xcb_create_cursor(conn, cursor, pixmap, pixmap, 0, 0, 0, 0, 0, 0, 0, 0);
-
-  xcb_free_gc(conn, gc);
-  xcb_free_pixmap(conn, pixmap);
-
-  return cursor;
+static xcb_get_geometry_reply_t *get_geometry(xcb_window_t w) {
+  return xcb_get_geometry_reply(conn, xcb_get_geometry(conn, w), NULL);
 }
 
-static void push_focus(xcb_window_t window) {
-  for (int i = 0; i <= focus_stack_top; i++) {
-    if (focus_stack[i] == window) {
-      for (int j = i; j < focus_stack_top; j++) {
-        focus_stack[j] = focus_stack[j + 1];
-      }
-      focus_stack_top--;
-      break;
-    }
-  }
-
-  if (focus_stack_top < MAX_WINDOWS - 1)
-    focus_stack[++focus_stack_top] = window;
+static int is_viewable(xcb_window_t w) {
+  xcb_get_window_attributes_reply_t *a = xcb_get_window_attributes_reply(conn, xcb_get_window_attributes(conn, w), NULL);
+  if (!a)
+    return 0;
+  int viewable = a->map_state == XCB_MAP_STATE_VIEWABLE && !a->override_redirect;
+  free(a);
+  return viewable;
 }
 
-static void remove_focus(xcb_window_t window) {
-  for (int i = 0; i <= focus_stack_top; i++) {
-    if (focus_stack[i] == window) {
-      for (int j = i; j < focus_stack_top; j++) {
-        focus_stack[j] = focus_stack[j + 1];
-      }
-      focus_stack_top--;
-      break;
-    }
-  }
-}
-
-static xcb_window_t get_top_focus() {
-  if (focus_stack_top >= 0)
-    return focus_stack[focus_stack_top];
-  return XCB_WINDOW_NONE;
-}
-
-static void set_input_focus_ts(xcb_connection_t *conn, xcb_window_t window, xcb_timestamp_t ts) {
-  if (ts == 0)
-    ts = XCB_CURRENT_TIME;
-
-  xcb_set_input_focus(conn, XCB_INPUT_FOCUS_POINTER_ROOT, window, ts);
-  active_window = window;
-  push_focus(window);
-
-  xcb_screen_iterator_t iter = xcb_setup_roots_iterator(xcb_get_setup(conn));
-  xcb_screen_t *screen = iter.data;
-  xcb_change_property(conn, XCB_PROP_MODE_REPLACE, screen->root, atom_net_active_window, XCB_ATOM_WINDOW, 32, 1, &window);
-
-  xcb_flush(conn);
-}
-
-static void set_input_focus(xcb_connection_t *conn, xcb_window_t window) {
-  set_input_focus_ts(conn, window, XCB_CURRENT_TIME);
-}
-
-static void remove_net_active_window(xcb_connection_t *conn) {
-  xcb_screen_iterator_t iter = xcb_setup_roots_iterator(xcb_get_setup(conn));
-  xcb_screen_t *screen = iter.data;
-  xcb_delete_property(conn, screen->root, atom_net_active_window);
-  xcb_flush(conn);
-}
-
-static void setup_atoms(xcb_connection_t *conn) {
-  xcb_intern_atom_cookie_t cookie_wm_state = xcb_intern_atom(conn, 0, strlen("_NET_WM_STATE"), "_NET_WM_STATE")
-                         , cookie_wm_state_above = xcb_intern_atom(conn, 0, strlen("_NET_WM_STATE_ABOVE"), "_NET_WM_STATE_ABOVE")
-                         , cookie_wm_state_fullscreen = xcb_intern_atom(conn, 0, strlen("_NET_WM_STATE_FULLSCREEN"), "_NET_WM_STATE_FULLSCREEN")
-                         , cookie_net_supported = xcb_intern_atom(conn, 0, strlen("_NET_SUPPORTED"), "_NET_SUPPORTED")
-                         , cookie_net_supporting_wm_check = xcb_intern_atom(conn, 0, strlen("_NET_SUPPORTING_WM_CHECK"), "_NET_SUPPORTING_WM_CHECK")
-                         , cookie_net_active_window = xcb_intern_atom(conn, 0, strlen("_NET_ACTIVE_WINDOW"), "_NET_ACTIVE_WINDOW")
-                         , cookie_net_wm_fullscreen_monitors = xcb_intern_atom(conn, 0, strlen("_NET_WM_FULLSCREEN_MONITORS"), "_NET_WM_FULLSCREEN_MONITORS")
-                         , cookie_net_wm_name = xcb_intern_atom(conn, 0, strlen("_NET_WM_NAME"), "_NET_WM_NAME")
-                         , cookie_net_wm_window_type = xcb_intern_atom(conn, 0, strlen("_NET_WM_WINDOW_TYPE"), "_NET_WM_WINDOW_TYPE")
-                         , cookie_net_wm_window_type_dock = xcb_intern_atom(conn, 0, strlen("_NET_WM_WINDOW_TYPE_DOCK"), "_NET_WM_WINDOW_TYPE_DOCK")
-                         , cookie_net_close_window = xcb_intern_atom(conn, 0, strlen("_NET_CLOSE_WINDOW"), "_NET_CLOSE_WINDOW")
-                         , cookie_net_wm_window_type_splash = xcb_intern_atom(conn, 0, strlen("_NET_WM_WINDOW_TYPE_SPLASH"), "_NET_WM_WINDOW_TYPE_SPLASH")
-                         , cookie_utf8_string = xcb_intern_atom(conn, 1, strlen("UTF8_STRING"), "UTF8_STRING")
-                         , cookie_wm_name = xcb_intern_atom(conn, 0, strlen("WM_NAME"), "WM_NAME")
-                         , cookie_wm_class = xcb_intern_atom(conn, 0, strlen("WM_CLASS"), "WM_CLASS")
-                         , cookie_wm_protocols = xcb_intern_atom(conn, 0, strlen("WM_PROTOCOLS"), "WM_PROTOCOLS")
-                         , cookie_wm_delete_window = xcb_intern_atom(conn, 0, strlen("WM_DELETE_WINDOW"), "WM_DELETE_WINDOW")
-                         , cookie_ctm = xcb_intern_atom(conn, 0, strlen("Coordinate Transformation Matrix"), "Coordinate Transformation Matrix")
-                         , cookie_float = xcb_intern_atom(conn, 0, strlen("FLOAT"), "FLOAT");
-
-  xcb_intern_atom_reply_t *reply_wm_state = xcb_intern_atom_reply(conn, cookie_wm_state, NULL)
-                        , *reply_wm_state_above = xcb_intern_atom_reply(conn, cookie_wm_state_above, NULL)
-                        , *reply_wm_state_fullscreen = xcb_intern_atom_reply(conn, cookie_wm_state_fullscreen, NULL)
-                        , *reply_net_supported = xcb_intern_atom_reply(conn, cookie_net_supported, NULL)
-                        , *reply_net_supporting_wm_check = xcb_intern_atom_reply(conn, cookie_net_supporting_wm_check, NULL)
-                        , *reply_net_active_window = xcb_intern_atom_reply(conn, cookie_net_active_window, NULL)
-                        , *reply_net_wm_fullscreen_monitors = xcb_intern_atom_reply(conn, cookie_net_wm_fullscreen_monitors, NULL)
-                        , *reply_net_wm_name = xcb_intern_atom_reply(conn, cookie_net_wm_name, NULL)
-                        , *reply_net_wm_window_type = xcb_intern_atom_reply(conn, cookie_net_wm_window_type, NULL)
-                        , *reply_net_wm_window_type_dock = xcb_intern_atom_reply(conn, cookie_net_wm_window_type_dock, NULL)
-                        , *reply_net_close_window = xcb_intern_atom_reply(conn, cookie_net_close_window, NULL)
-                        , *reply_net_wm_window_type_splash = xcb_intern_atom_reply(conn, cookie_net_wm_window_type_splash, NULL)
-                        , *reply_utf8_string = xcb_intern_atom_reply(conn, cookie_utf8_string, NULL)
-                        , *reply_wm_name = xcb_intern_atom_reply(conn, cookie_wm_name, NULL)
-                        , *reply_wm_class = xcb_intern_atom_reply(conn, cookie_wm_class, NULL)
-                        , *reply_wm_protocols = xcb_intern_atom_reply(conn, cookie_wm_protocols, NULL)
-                        , *reply_wm_delete_window = xcb_intern_atom_reply(conn, cookie_wm_delete_window, NULL)
-                        , *reply_ctm = xcb_intern_atom_reply(conn, cookie_ctm, NULL)
-                        , *reply_float = xcb_intern_atom_reply(conn, cookie_float, NULL);
-
-  if (reply_wm_state) { atom_net_wm_state = reply_wm_state->atom; free(reply_wm_state); }
-  if (reply_wm_state_above) { atom_net_wm_state_above = reply_wm_state_above->atom; free(reply_wm_state_above); }
-  if (reply_wm_state_fullscreen) { atom_net_wm_state_fullscreen = reply_wm_state_fullscreen->atom; free(reply_wm_state_fullscreen); }
-  if (reply_net_supported) { atom_net_supported = reply_net_supported->atom; free(reply_net_supported); }
-  if (reply_net_supporting_wm_check) { atom_net_supporting_wm_check = reply_net_supporting_wm_check->atom; free(reply_net_supporting_wm_check); }
-  if (reply_net_active_window) { atom_net_active_window = reply_net_active_window->atom; free(reply_net_active_window); }
-  if (reply_net_wm_fullscreen_monitors) { atom_net_wm_fullscreen_monitors = reply_net_wm_fullscreen_monitors->atom; free(reply_net_wm_fullscreen_monitors); }
-  if (reply_net_wm_name) { atom_net_wm_name = reply_net_wm_name->atom; free(reply_net_wm_name); }
-  if (reply_net_wm_window_type) { atom_net_wm_window_type = reply_net_wm_window_type->atom; free(reply_net_wm_window_type); }
-  if (reply_net_wm_window_type_dock) { atom_net_wm_window_type_dock = reply_net_wm_window_type_dock->atom; free(reply_net_wm_window_type_dock); }
-  if (reply_net_close_window) { atom_net_close_window = reply_net_close_window->atom; free(reply_net_close_window); }
-  if (reply_net_wm_window_type_splash) { atom_net_wm_window_type_splash = reply_net_wm_window_type_splash->atom; free(reply_net_wm_window_type_splash); }
-  if (reply_utf8_string) { atom_utf8_string = reply_utf8_string->atom; free(reply_utf8_string); }
-  if (reply_wm_name) { atom_wm_name = reply_wm_name->atom; free(reply_wm_name); }
-  if (reply_wm_class) { atom_wm_class = reply_wm_class->atom; free(reply_wm_class); }
-  if (reply_wm_protocols) { atom_wm_protocols = reply_wm_protocols->atom; free(reply_wm_protocols); }
-  if (reply_wm_delete_window) { atom_wm_delete_window = reply_wm_delete_window->atom; free(reply_wm_delete_window); }
-  if (reply_ctm) { atom_coordinate_transformation_matrix = reply_ctm->atom; free(reply_ctm); }
-  if (reply_float) { atom_float = reply_float->atom; free(reply_float); }
-}
-
-static int is_always_on_top(xcb_window_t window) {
-  for (int i = 0; i < always_on_top_count; i++) {
-    if (always_on_top_windows[i] == window)
-      return 1;
-  }
-  return 0;
-}
-
-static void add_to_always_on_top(xcb_window_t window) {
-  if (is_always_on_top(window))
-    return;
-
-  if (always_on_top_count < MAX_WINDOWS)
-    always_on_top_windows[always_on_top_count++] = window;
-}
-
-static void remove_from_always_on_top(xcb_window_t window) {
-  for (int i = 0; i < always_on_top_count; i++) {
-    if (always_on_top_windows[i] == window) {
-      for (int j = i; j < always_on_top_count - 1; j++) {
-        always_on_top_windows[j] = always_on_top_windows[j + 1];
-      }
-      always_on_top_count--;
-      break;
-    }
-  }
-}
-
-static int is_fullscreen_window(xcb_window_t window) {
-  for (int i = 0; i < fullscreen_count; i++) {
-    if (fs_windows[i].window == window)
-      return 1;
-  }
-  return 0;
-}
-
-static void setup_ewmh(xcb_connection_t *conn, xcb_screen_t *screen) {
-  wm_support_window = xcb_generate_id(conn);
-
-  xcb_create_window(conn, XCB_COPY_FROM_PARENT, wm_support_window, screen->root, 0, 0, 1, 1, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, 0, NULL);
-  xcb_change_property(conn, XCB_PROP_MODE_REPLACE, screen->root, atom_net_supporting_wm_check, XCB_ATOM_WINDOW, 32, 1, &wm_support_window);
-  xcb_change_property(conn, XCB_PROP_MODE_REPLACE, wm_support_window, atom_net_supporting_wm_check, XCB_ATOM_WINDOW, 32, 1, &wm_support_window);
-
-  xcb_atom_t supported_atoms[] = {
-    atom_net_wm_state,
-    atom_net_wm_state_above,
-    atom_net_wm_state_fullscreen,
-    atom_net_active_window,
-    atom_net_wm_fullscreen_monitors,
-    atom_net_wm_name,
-    atom_net_wm_window_type,
-    atom_net_close_window,
-    atom_net_wm_window_type_splash
-  };
-  xcb_change_property(conn, XCB_PROP_MODE_REPLACE, screen->root, atom_net_supported, XCB_ATOM_ATOM, 32, sizeof(supported_atoms) / sizeof(xcb_atom_t), supported_atoms);
-  const char *wm_name = "SinWM";
-  xcb_change_property(conn, XCB_PROP_MODE_REPLACE, wm_support_window, atom_wm_name, XCB_ATOM_STRING, 8, strlen(wm_name), wm_name);
-  const char *net_wm_name = "SinWM";
-  xcb_change_property(conn, XCB_PROP_MODE_REPLACE, wm_support_window, atom_net_wm_name, atom_utf8_string, 8, strlen(net_wm_name), net_wm_name);
-  const char *wm_class = "myminimalwm\0SinWM";
-  xcb_change_property(conn, XCB_PROP_MODE_REPLACE, wm_support_window, atom_wm_class, XCB_ATOM_STRING, 8, strlen(wm_class) + 1, wm_class);
-  xcb_atom_t protocols[] = { atom_wm_delete_window };
-  xcb_change_property(conn, XCB_PROP_MODE_REPLACE, wm_support_window, atom_wm_protocols, XCB_ATOM_ATOM, 32, sizeof(protocols)/sizeof(xcb_atom_t), protocols);
-
-  xcb_map_window(conn, wm_support_window);
-  xcb_flush(conn);
-}
-
-static void send_configure_notify(xcb_connection_t *conn, xcb_window_t window, int x, int y, int width, int height) {
+static void send_configure_notify(xcb_window_t w, int x, int y, int width, int height, int border) {
   xcb_configure_notify_event_t ev;
   memset(&ev, 0, sizeof(ev));
-
-  ev.response_type   = XCB_CONFIGURE_NOTIFY;
-  ev.event           = window;
-  ev.window          = window;
-  ev.above_sibling   = XCB_WINDOW_NONE;
-  ev.x               = x;
-  ev.y               = y;
-  ev.width           = width;
-  ev.height          = height;
-  ev.border_width    = 0;
-  ev.override_redirect = 0;
-
-  xcb_send_event(conn, 0, window, XCB_EVENT_MASK_STRUCTURE_NOTIFY, (const char *)&ev);
-  xcb_flush(conn);
+  ev.response_type = XCB_CONFIGURE_NOTIFY;
+  ev.event = w;
+  ev.window = w;
+  ev.above_sibling = XCB_WINDOW_NONE;
+  ev.x = x;
+  ev.y = y;
+  ev.width = width;
+  ev.height = height;
+  ev.border_width = border;
+  xcb_send_event(conn, 0, w, XCB_EVENT_MASK_STRUCTURE_NOTIFY, (const char *)&ev);
 }
 
-static xcb_randr_output_t get_primary_output(xcb_connection_t *conn, xcb_window_t root) {
-  xcb_randr_get_output_primary_cookie_t c = xcb_randr_get_output_primary(conn, root);
-  xcb_randr_get_output_primary_reply_t *r = xcb_randr_get_output_primary_reply(conn, c, NULL);
+static void move_resize(xcb_window_t w, int x, int y, int width, int height) {
+  xcb_get_geometry_reply_t *g = get_geometry(w);
+  if (!g)
+    return;
 
-  if (!r)
-    return XCB_NONE;
-
-  xcb_randr_output_t primary = r->output;
-  free(r);
-  return primary;
-}
-
-static monitor_t *get_primary_monitor(xcb_connection_t *conn, xcb_screen_t *screen) {
-  xcb_randr_output_t primary_output = get_primary_output(conn, screen->root);
-
-  if (primary_output == XCB_NONE)
-    return NULL;
-
-  xcb_randr_get_output_info_reply_t *info = xcb_randr_get_output_info_reply(conn, xcb_randr_get_output_info(conn, primary_output, XCB_CURRENT_TIME), NULL);
-
-  if (!info)
-    return NULL;
-
-  xcb_randr_crtc_t crtc = info->crtc;
-  free(info);
-
-  if (crtc == XCB_NONE)
-    return NULL;
-
-  for (int i = 0; i < monitor_count; i++) {
-    if (monitors[i].crtc == crtc)
-      return &monitors[i];
+  if (g->x != x || g->y != y || g->width != width || g->height != height) {
+    uint32_t values[] = { (uint32_t)x, (uint32_t)y, (uint32_t)width, (uint32_t)height };
+    xcb_configure_window(conn, w, XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y | XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, values);
+    send_configure_notify(w, x, y, width, height, g->border_width);
   }
+  free(g);
+}
 
+static void raise_window(xcb_window_t w) {
+  uint32_t mode = XCB_STACK_MODE_ABOVE;
+  xcb_configure_window(conn, w, XCB_CONFIG_WINDOW_STACK_MODE, &mode);
+}
+
+static client_t *find_client(xcb_window_t w) {
+  for (int i = 0; i < client_count; i++)
+    if (clients[i].window == w)
+      return &clients[i];
   return NULL;
 }
 
-static int cmp_monitor_xy(const void *a, const void *b) {
-  const monitor_t *ma = (const monitor_t *)a;
-  const monitor_t *mb = (const monitor_t *)b;
-  if (ma->x != mb->x)
-    return (ma->x < mb->x) ? -1 : 1;
-  if (ma->y != mb->y)
-    return (ma->y < mb->y) ? -1 : 1;
+static client_t *create_client(xcb_window_t w) {
+  if (client_count >= MAX_CLIENTS) {
+    LOG("Too many windows, not managing 0x%08x", w);
+    return NULL;
+  }
+  client_t *c = &clients[client_count++];
+  memset(c, 0, sizeof(*c));
+  c->window = w;
+  for (int i = 0; i < 4; i++)
+    c->monitor_refs[i] = -1;
+  return c;
+}
+
+static void remove_client(client_t *c) {
+  int i = c - clients;
+  memmove(&clients[i], &clients[i + 1], (size_t)(client_count - i - 1) * sizeof(clients[0]));
+  client_count--;
+}
+
+static void restack(void) {
+  for (int i = 0; i < client_count; i++)
+    if (clients[i].mapped && (clients[i].dock || clients[i].above))
+      raise_window(clients[i].window);
+}
+
+static void update_client_list(void) {
+  xcb_window_t list[MAX_CLIENTS];
+  int n = 0;
+  for (int i = 0; i < client_count; i++)
+    if (clients[i].mapped)
+      list[n++] = clients[i].window;
+  xcb_change_property(conn, XCB_PROP_MODE_REPLACE, root, atoms[NET_CLIENT_LIST], XCB_ATOM_WINDOW, 32, n, list);
+}
+
+static void set_wm_state(xcb_window_t w, uint32_t state) {
+  uint32_t data[] = { state, XCB_WINDOW_NONE };
+  xcb_change_property(conn, XCB_PROP_MODE_REPLACE, w, atoms[WM_STATE], atoms[WM_STATE], 32, 2, data);
+}
+
+static void set_active(xcb_window_t w) {
+  active_window = w;
+  if (w == XCB_WINDOW_NONE)
+    xcb_delete_property(conn, root, atoms[NET_ACTIVE_WINDOW]);
+  else
+    xcb_change_property(conn, XCB_PROP_MODE_REPLACE, root, atoms[NET_ACTIVE_WINDOW], XCB_ATOM_WINDOW, 32, 1, &w);
+}
+
+static int focusable(client_t *c) {
+  return c->mapped && !c->dock && !c->splash;
+}
+
+static void focus_client(client_t *c, xcb_timestamp_t time) {
+  xcb_set_input_focus(conn, XCB_INPUT_FOCUS_POINTER_ROOT, c->window, time ? time : XCB_CURRENT_TIME);
+  c->focus_order = ++focus_counter;
+  set_active(c->window);
+}
+
+static void focus_next(void) {
+  client_t *best = NULL;
+  for (int i = 0; i < client_count; i++)
+    if (focusable(&clients[i]) && clients[i].focus_order && (!best || clients[i].focus_order > best->focus_order))
+      best = &clients[i];
+
+  if (best) {
+    focus_client(best, 0);
+  } else {
+    xcb_set_input_focus(conn, XCB_INPUT_FOCUS_POINTER_ROOT, root, XCB_CURRENT_TIME);
+    set_active(XCB_WINDOW_NONE);
+  }
+}
+
+static int monitor_has_port(const monitor_t *m, const char *port) {
+  for (int i = 0; i < m->port_count; i++)
+    if (strcmp(m->ports[i], port) == 0)
+      return 1;
   return 0;
 }
 
-static int get_output_name(xcb_connection_t *conn, xcb_randr_output_t output, char out_name[OUTPUT_NAME_MAX]) {
-  out_name[0] = '\0';
+static monitor_t *monitor_by_port(const char *port) {
+  for (int i = 0; i < monitor_count; i++)
+    if (monitor_has_port(&monitors[i], port))
+      return &monitors[i];
+  return NULL;
+}
 
+static monitor_t *monitor_by_index(int index) {
+  return (index >= 0 && index < monitor_count) ? &monitors[index] : NULL;
+}
+
+static monitor_t *primary_monitor(void) {
+  monitor_t *leftmost = NULL;
+  for (int i = 0; i < monitor_count; i++) {
+    if (monitors[i].primary)
+      return &monitors[i];
+    if (!leftmost || monitors[i].x < leftmost->x || (monitors[i].x == leftmost->x && monitors[i].y < leftmost->y))
+      leftmost = &monitors[i];
+  }
+  return leftmost;
+}
+
+static monitor_t *monitor_for_rect(int x, int y, int width, int height) {
+  monitor_t *best = NULL;
+  long best_area = 0;
+  for (int i = 0; i < monitor_count; i++) {
+    monitor_t *m = &monitors[i];
+    int x1 = m->x > x ? m->x : x;
+    int y1 = m->y > y ? m->y : y;
+    int x2 = m->x + m->width < x + width ? m->x + m->width : x + width;
+    int y2 = m->y + m->height < y + height ? m->y + m->height : y + height;
+    long area = (x2 > x1 && y2 > y1) ? (long)(x2 - x1) * (y2 - y1) : 0;
+    if (area > best_area) {
+      best_area = area;
+      best = m;
+    }
+  }
+  return best;
+}
+
+static void read_port_name(xcb_randr_output_t output, char name[NAME_LEN], int *rotation, xcb_randr_crtc_t *crtc_id) {
+  name[0] = '\0';
   xcb_randr_get_output_info_reply_t *info = xcb_randr_get_output_info_reply(conn, xcb_randr_get_output_info(conn, output, XCB_CURRENT_TIME), NULL);
-
   if (!info)
-    return -1;
+    return;
 
   int len = xcb_randr_get_output_info_name_length(info);
-  const char *name = (const char *)xcb_randr_get_output_info_name(info);
+  if (len >= NAME_LEN)
+    len = NAME_LEN - 1;
+  memcpy(name, xcb_randr_get_output_info_name(info), len);
+  name[len] = '\0';
 
-  if (len <= 0 || !name) {
-    free(info);
-    return -1;
+  if (crtc_id)
+    *crtc_id = info->crtc;
+  if (rotation && info->crtc != XCB_NONE) {
+    xcb_randr_get_crtc_info_reply_t *crtc = xcb_randr_get_crtc_info_reply(conn, xcb_randr_get_crtc_info(conn, info->crtc, XCB_CURRENT_TIME), NULL);
+    if (crtc) {
+      *rotation = crtc->rotation & 0x0f;
+      free(crtc);
+    }
+  }
+  free(info);
+}
+
+static void read_atom_name(xcb_atom_t atom, char name[NAME_LEN]) {
+  name[0] = '\0';
+  xcb_get_atom_name_reply_t *r = xcb_get_atom_name_reply(conn, xcb_get_atom_name(conn, atom), NULL);
+  if (!r)
+    return;
+  int len = xcb_get_atom_name_name_length(r);
+  if (len >= NAME_LEN)
+    len = NAME_LEN - 1;
+  memcpy(name, xcb_get_atom_name_name(r), len);
+  name[len] = '\0';
+  free(r);
+}
+
+static void query_monitors(void) {
+  xcb_randr_get_monitors_reply_t *r = xcb_randr_get_monitors_reply(conn, xcb_randr_get_monitors(conn, root, 1), NULL);
+  if (!r) {
+    LOG("Failed to get RandR monitors");
+    return;
   }
 
-  if (len >= OUTPUT_NAME_MAX)
-    len = OUTPUT_NAME_MAX - 1;
+  monitor_t found[MAX_MONITORS];
+  int n = 0;
 
-  memcpy(out_name, name, len);
-  out_name[len] = '\0';
+  xcb_randr_monitor_info_iterator_t it = xcb_randr_get_monitors_monitors_iterator(r);
+  for (; it.rem && n < MAX_MONITORS; xcb_randr_monitor_info_next(&it)) {
+    xcb_randr_monitor_info_t *info = it.data;
+    if (info->width == 0 || info->height == 0)
+      continue;
 
+    monitor_t *m = &found[n++];
+    memset(m, 0, sizeof(*m));
+    m->x = info->x;
+    m->y = info->y;
+    m->width = info->width;
+    m->height = info->height;
+    m->primary = info->primary;
+    m->automatic = info->automatic;
+    m->rotation = XCB_RANDR_ROTATION_ROTATE_0;
+
+    xcb_randr_output_t *outputs = xcb_randr_monitor_info_outputs(info);
+    int count = xcb_randr_monitor_info_outputs_length(info);
+    for (int i = 0; i < count && m->port_count < MAX_PORTS; i++) {
+      read_port_name(outputs[i], m->ports[m->port_count], i == 0 ? &m->rotation : NULL, i == 0 ? &m->crtc : NULL);
+      if (m->ports[m->port_count][0])
+        m->port_count++;
+    }
+    if (m->port_count == 0) {
+      read_atom_name(info->name, m->ports[0]);
+      m->port_count = 1;
+    }
+  }
+  free(r);
+
+  if (n == 0) {
+    if (monitor_count > 0)
+      LOG("No active monitors reported; keeping previous layout (%d monitors)", monitor_count);
+    return;
+  }
+
+  memcpy(monitors, found, (size_t)n * sizeof(found[0]));
+  monitor_count = n;
+  desktop_width = 0;
+  desktop_height = 0;
+  for (int i = 0; i < n; i++) {
+    if (monitors[i].x + monitors[i].width > desktop_width)
+      desktop_width = monitors[i].x + monitors[i].width;
+    if (monitors[i].y + monitors[i].height > desktop_height)
+      desktop_height = monitors[i].y + monitors[i].height;
+  }
+}
+
+static int layout_changed(void) {
+  return monitor_count != previous_monitor_count || memcmp(monitors, previous_monitors, (size_t)monitor_count * sizeof(monitors[0])) != 0;
+}
+
+static void log_layout(void) {
+  char line[1024];
+  int len = snprintf(line, sizeof(line), "Monitors (%dx%d):", desktop_width, desktop_height);
+  for (int i = 0; i < monitor_count && len < (int)sizeof(line); i++)
+    len += snprintf(line + len, sizeof(line) - len, " [%d] %s %dx%d+%d+%d%s", i, monitors[i].ports[0], monitors[i].width, monitors[i].height, monitors[i].x, monitors[i].y, monitors[i].primary ? " primary" : "");
+  LOG("%s", line);
+}
+
+static void move_crtc(xcb_randr_crtc_t crtc, int x, xcb_timestamp_t config_time) {
+  xcb_randr_get_crtc_info_reply_t *info = xcb_randr_get_crtc_info_reply(conn, xcb_randr_get_crtc_info(conn, crtc, config_time), NULL);
+  if (!info)
+    return;
+
+  xcb_randr_set_crtc_config_reply_t *r = xcb_randr_set_crtc_config_reply(conn,
+    xcb_randr_set_crtc_config(conn, crtc, XCB_CURRENT_TIME, config_time, x, 0, info->mode, info->rotation,
+                              xcb_randr_get_crtc_info_outputs_length(info), xcb_randr_get_crtc_info_outputs(info)), NULL);
+  if (!r || r->status != XCB_RANDR_SET_CONFIG_SUCCESS)
+    LOG("Failed to move CRTC %u to x=%d (status %d)", crtc, x, r ? r->status : -1);
+  free(r);
   free(info);
+}
+
+static void remember_settled_layout(void) {
+  memcpy(settled, monitors, sizeof(monitors));
+  settled_count = monitor_count;
+}
+
+static int only_sizes_changed(void) {
+  if (monitor_count != settled_count)
+    return 0;
+
+  int resized = 0;
+  for (int i = 0; i < monitor_count; i++) {
+    monitor_t *before = NULL;
+    for (int j = 0; j < settled_count && !before; j++)
+      if (strcmp(settled[j].ports[0], monitors[i].ports[0]) == 0)
+        before = &settled[j];
+    if (!before || before->x != monitors[i].x || before->y != monitors[i].y)
+      return 0;
+    if (before->width != monitors[i].width || before->height != monitors[i].height)
+      resized = 1;
+  }
+  return resized;
+}
+
+static void pack_monitors(void) {
+  if (monitor_count < 2)
+    return;
+
+  monitor_t *row[MAX_MONITORS];
+  for (int i = 0; i < monitor_count; i++) {
+    if (!monitors[i].automatic || monitors[i].crtc == XCB_NONE || monitors[i].y != 0)
+      return;
+    int j = i;
+    while (j > 0 && row[j - 1]->x > monitors[i].x) {
+      row[j] = row[j - 1];
+      j--;
+    }
+    row[j] = &monitors[i];
+  }
+
+  int x = 0, height = 0, gaps = 0;
+  for (int i = 0; i < monitor_count; i++) {
+    if (i > 0 && row[i]->x < row[i - 1]->x + row[i - 1]->width)
+      return;
+    if (row[i]->x != x)
+      gaps = 1;
+    x += row[i]->width;
+    if (row[i]->height > height)
+      height = row[i]->height;
+  }
+  if (!gaps)
+    return;
+
+  xcb_randr_get_screen_resources_current_reply_t *res = xcb_randr_get_screen_resources_current_reply(conn, xcb_randr_get_screen_resources_current(conn, root), NULL);
+  if (!res)
+    return;
+
+  LOG("Displays have gaps; laying them out left to right");
+  xcb_randr_crtc_t crtcs[MAX_MONITORS];
+  int targets[MAX_MONITORS];
+  for (int i = 0, left = 0; i < monitor_count; left += row[i]->width, i++) {
+    crtcs[i] = row[i]->crtc;
+    targets[i] = row[i]->x != left ? left : -1;
+  }
+  xcb_grab_server(conn);
+  for (int i = 0; i < monitor_count; i++)
+    if (targets[i] >= 0)
+      move_crtc(crtcs[i], targets[i], res->config_timestamp);
+  int mm_width = screen->width_in_pixels ? x * screen->width_in_millimeters / screen->width_in_pixels : x * 254 / 960;
+  int mm_height = screen->height_in_pixels ? height * screen->height_in_millimeters / screen->height_in_pixels : height * 254 / 960;
+  xcb_randr_set_screen_size(conn, root, x, height, mm_width, mm_height);
+  xcb_ungrab_server(conn);
+  free(res);
+}
+
+static void grow(const monitor_t *m, int *found, int *x1, int *y1, int *x2, int *y2) {
+  if (!*found || m->x < *x1) *x1 = m->x;
+  if (!*found || m->y < *y1) *y1 = m->y;
+  if (!*found || m->x + m->width > *x2) *x2 = m->x + m->width;
+  if (!*found || m->y + m->height > *y2) *y2 = m->y + m->height;
+  *found = 1;
+}
+
+static monitor_t *fallback_monitor(client_t *c) {
+  monitor_t *m = monitor_for_rect(c->restore.x, c->restore.y, c->restore.width, c->restore.height);
+  return m ? m : primary_monitor();
+}
+
+static int fullscreen_rect(client_t *c, int *x, int *y, int *width, int *height) {
+  if (monitor_count == 0)
+    return -1;
+
+  int found = 0, x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+
+  if (c->span_all) {
+    for (int i = 0; i < monitor_count; i++)
+      grow(&monitors[i], &found, &x1, &y1, &x2, &y2);
+  } else {
+    for (int i = 0; i < 4; i++) {
+      monitor_t *m = NULL;
+      if (c->monitor_ports[i][0]) {
+        m = monitor_by_port(c->monitor_ports[i]);
+      } else if (c->has_monitors && (m = monitor_by_index(c->monitor_refs[i]))) {
+        memcpy(c->monitor_ports[i], m->ports[0], NAME_LEN);
+      }
+      if (m)
+        grow(m, &found, &x1, &y1, &x2, &y2);
+    }
+
+    if (!found && !c->has_monitors && !c->monitor_ports[0][0]) {
+      monitor_t *m = fallback_monitor(c);
+      for (int i = 0; i < 4; i++)
+        memcpy(c->monitor_ports[i], m->ports[0], NAME_LEN);
+      grow(m, &found, &x1, &y1, &x2, &y2);
+    }
+
+    if (!found)
+      grow(fallback_monitor(c), &found, &x1, &y1, &x2, &y2);
+  }
+
+  *x = x1;
+  *y = y1;
+  *width = x2 - x1;
+  *height = y2 - y1;
   return 0;
 }
 
-static void build_xinerama_map(xcb_connection_t *conn) {
-  ewmh_index_count = 0;
+static void apply_fullscreen(client_t *c) {
+  int x, y, width, height;
+  if (fullscreen_rect(c, &x, &y, &width, &height) != 0)
+    return;
+  move_resize(c->window, x, y, width, height);
+  raise_window(c->window);
+}
 
-  xcb_xinerama_is_active_reply_t *active_reply = xcb_xinerama_is_active_reply(conn, xcb_xinerama_is_active(conn), NULL);
-  if (!active_reply)
+static void set_fullscreen_monitors(client_t *c, const int32_t refs[4]) {
+  c->span_all = refs[0] == -1 && refs[1] == -1 && refs[2] == -1 && refs[3] == -1;
+  c->has_monitors = !c->span_all;
+  memcpy(c->monitor_refs, refs, sizeof(c->monitor_refs));
+  memset(c->monitor_ports, 0, sizeof(c->monitor_ports));
+}
+
+static void load_fullscreen_monitors(client_t *c) {
+  xcb_get_property_reply_t *r = get_property(c->window, atoms[NET_WM_FULLSCREEN_MONITORS], XCB_ATOM_CARDINAL, 4);
+  if (r && r->format == 32 && r->value_len == 4) {
+    int32_t *refs = xcb_get_property_value(r);
+    if ((!c->has_monitors && !c->span_all) || memcmp(refs, c->monitor_refs, sizeof(c->monitor_refs)) != 0)
+      set_fullscreen_monitors(c, refs);
+  } else if (c->has_monitors || c->span_all) {
+    int32_t none[4] = { -1, -1, -1, -1 };
+    set_fullscreen_monitors(c, none);
+    c->span_all = 0;
+    c->has_monitors = 0;
+  }
+  free(r);
+}
+
+static void enter_fullscreen(client_t *c) {
+  if (!c->fullscreen) {
+    xcb_get_property_reply_t *r = get_property(c->window, atoms[SINWM_RESTORE_GEOMETRY], XCB_ATOM_CARDINAL, 4);
+    if (r && r->format == 32 && r->value_len == 4) {
+      int32_t *v = xcb_get_property_value(r);
+      c->restore = (xcb_rectangle_t){ v[0], v[1], v[2], v[3] };
+    } else {
+      xcb_get_geometry_reply_t *g = get_geometry(c->window);
+      if (!g) {
+        free(r);
+        return;
+      }
+      c->restore = (xcb_rectangle_t){ g->x, g->y, g->width, g->height };
+      free(g);
+      int32_t v[4] = { c->restore.x, c->restore.y, c->restore.width, c->restore.height };
+      xcb_change_property(conn, XCB_PROP_MODE_REPLACE, c->window, atoms[SINWM_RESTORE_GEOMETRY], XCB_ATOM_CARDINAL, 32, 4, v);
+    }
+    free(r);
+
+    if (!c->has_monitors)
+      memset(c->monitor_ports, 0, sizeof(c->monitor_ports));
+    c->fullscreen = 1;
+  }
+
+  set_state_atom(c->window, atoms[NET_WM_STATE_FULLSCREEN], 1);
+  apply_fullscreen(c);
+  restack();
+}
+
+static void leave_fullscreen(client_t *c) {
+  set_state_atom(c->window, atoms[NET_WM_STATE_FULLSCREEN], 0);
+  if (!c->fullscreen)
     return;
 
-  int active = active_reply->state;
-  free(active_reply);
+  c->fullscreen = 0;
+  if (!c->has_monitors)
+    memset(c->monitor_ports, 0, sizeof(c->monitor_ports));
+  xcb_delete_property(conn, c->window, atoms[SINWM_RESTORE_GEOMETRY]);
+  move_resize(c->window, c->restore.x, c->restore.y, c->restore.width, c->restore.height);
+}
 
-  if (!active)
+static void move_offscreen_windows(void) {
+  monitor_t *primary = primary_monitor();
+  if (!primary)
     return;
 
-  xcb_xinerama_query_screens_reply_t *screens_reply = xcb_xinerama_query_screens_reply(conn, xcb_xinerama_query_screens(conn), NULL);
-  if (!screens_reply)
+  xcb_query_tree_reply_t *tree = xcb_query_tree_reply(conn, xcb_query_tree(conn, root), NULL);
+  if (!tree)
     return;
 
-  int n = xcb_xinerama_query_screens_screen_info_length(screens_reply);
-  xcb_xinerama_screen_info_t *info = xcb_xinerama_query_screens_screen_info(screens_reply);
+  xcb_window_t *children = xcb_query_tree_children(tree);
+  int len = xcb_query_tree_children_length(tree);
 
-  for (int i = 0; i < n && ewmh_index_count < MAX_MONITORS; i++) {
-    int found = -1;
-    for (int j = 0; j < monitor_count; j++) {
-      if (monitors[j].x == info[i].x_org && monitors[j].y == info[i].y_org &&
-          monitors[j].width == info[i].width && monitors[j].height == info[i].height) {
-        found = j;
+  for (int i = 0; i < len; i++) {
+    xcb_window_t w = children[i];
+    client_t *c = find_client(w);
+    if (w == support_window || (c && (c->fullscreen || c->dock || c->splash)))
+      continue;
+    if (!c && (has_atom(w, atoms[NET_WM_WINDOW_TYPE], atoms[NET_WM_WINDOW_TYPE_DOCK]) || has_atom(w, atoms[NET_WM_WINDOW_TYPE], atoms[NET_WM_WINDOW_TYPE_SPLASH])))
+      continue;
+
+    xcb_get_window_attributes_reply_t *a = xcb_get_window_attributes_reply(conn, xcb_get_window_attributes(conn, w), NULL);
+    int skip = !a || a->override_redirect;
+    free(a);
+    if (skip)
+      continue;
+
+    xcb_get_geometry_reply_t *g = get_geometry(w);
+    if (!g)
+      continue;
+    if (!monitor_for_rect(g->x, g->y, g->width, g->height)) {
+      int width = g->width > primary->width ? primary->width : g->width;
+      int height = g->height > primary->height ? primary->height : g->height;
+      move_resize(w, primary->x, primary->y, width, height);
+    }
+    free(g);
+  }
+  free(tree);
+}
+
+static int root_is_32bpp(void) {
+  xcb_format_iterator_t it = xcb_setup_pixmap_formats_iterator(xcb_get_setup(conn));
+  for (; it.rem; xcb_format_next(&it))
+    if (it.data->depth == screen->root_depth)
+      return it.data->bits_per_pixel == 32;
+  return 0;
+}
+
+static int load_wallpaper(const char *path) {
+  if (!root_is_32bpp()) {
+    LOG("Root depth %d is not stored as 32bpp; wallpaper disabled", screen->root_depth);
+    return 0;
+  }
+
+  png_image img;
+  memset(&img, 0, sizeof(img));
+  img.version = PNG_IMAGE_VERSION;
+  if (!png_image_begin_read_from_file(&img, path)) {
+    if (access(path, F_OK) == 0)
+      LOG("Failed to decode wallpaper %s (%s)", path, img.message);
+    return 0;
+  }
+
+  if (img.width == 0 || img.height == 0 || img.width > 32767 || img.height > 32767) {
+    LOG("Wallpaper %s has unsupported size %ux%u", path, img.width, img.height);
+    png_image_free(&img);
+    return 0;
+  }
+
+  int lsb = xcb_get_setup(conn)->image_byte_order == XCB_IMAGE_ORDER_LSB_FIRST;
+  img.format = lsb ? PNG_FORMAT_BGRA : PNG_FORMAT_ARGB;
+  uint8_t *pixels = malloc(PNG_IMAGE_SIZE(img));
+  if (!pixels || !png_image_finish_read(&img, NULL, pixels, 0, NULL)) {
+    LOG("Failed to decode wallpaper %s (%s)", path, pixels ? img.message : "out of memory");
+    free(pixels);
+    png_image_free(&img);
+    return 0;
+  }
+
+  int width = img.width, height = img.height;
+  for (size_t i = 0; i < (size_t)width * height; i++)
+    pixels[i * 4 + (lsb ? 3 : 0)] = 0xFF;
+
+  if (wallpaper_pixmap != XCB_PIXMAP_NONE)
+    xcb_free_pixmap(conn, wallpaper_pixmap);
+  wallpaper_pixmap = xcb_generate_id(conn);
+  xcb_create_pixmap(conn, screen->root_depth, wallpaper_pixmap, root, width, height);
+
+  xcb_gcontext_t gc = xcb_generate_id(conn);
+  xcb_create_gc(conn, gc, wallpaper_pixmap, 0, NULL);
+  uint32_t stride = width * 4;
+  uint32_t max_bytes = xcb_get_maximum_request_length(conn) * 4;
+  int rows = max_bytes > 64 + stride ? (int)((max_bytes - 64) / stride) : 1;
+  for (int y = 0; y < height; y += rows) {
+    int n = height - y < rows ? height - y : rows;
+    xcb_put_image(conn, XCB_IMAGE_FORMAT_Z_PIXMAP, wallpaper_pixmap, gc, width, n, 0, y, 0, screen->root_depth, n * stride, pixels + (size_t)y * stride);
+  }
+  xcb_free_gc(conn, gc);
+  free(pixels);
+  png_image_free(&img);
+
+  wallpaper_width = width;
+  wallpaper_height = height;
+  return 1;
+}
+
+static void draw_wallpaper(void) {
+  if (monitor_count == 0 || desktop_width <= 0 || desktop_height <= 0)
+    return;
+
+  if (wallpaper_pixmap == XCB_PIXMAP_NONE) {
+    xcb_change_window_attributes(conn, root, XCB_CW_BACK_PIXEL, &screen->black_pixel);
+    xcb_clear_area(conn, 0, root, 0, 0, 0, 0);
+    return;
+  }
+
+  xcb_pixmap_t background = xcb_generate_id(conn);
+  xcb_create_pixmap(conn, screen->root_depth, background, root, desktop_width, desktop_height);
+  xcb_gcontext_t gc = xcb_generate_id(conn);
+  xcb_create_gc(conn, gc, background, XCB_GC_FOREGROUND, &screen->black_pixel);
+  xcb_poly_fill_rectangle(conn, background, gc, 1, &(xcb_rectangle_t){ 0, 0, desktop_width, desktop_height });
+
+  for (int i = 0; i < monitor_count; i++) {
+    monitor_t *m = &monitors[i];
+    int dx = (m->width - wallpaper_width) / 2, sx = 0, w = wallpaper_width;
+    int dy = (m->height - wallpaper_height) / 2, sy = 0, h = wallpaper_height;
+    if (dx < 0) { sx = -dx; dx = 0; w = m->width; }
+    if (dy < 0) { sy = -dy; dy = 0; h = m->height; }
+    xcb_copy_area(conn, wallpaper_pixmap, background, gc, sx, sy, m->x + dx, m->y + dy, w, h);
+  }
+  xcb_free_gc(conn, gc);
+
+  xcb_change_window_attributes(conn, root, XCB_CW_BACK_PIXMAP, &background);
+  xcb_clear_area(conn, 0, root, 0, 0, 0, 0);
+  xcb_change_property(conn, XCB_PROP_MODE_REPLACE, root, atoms[XROOTPMAP_ID], XCB_ATOM_PIXMAP, 32, 1, &background);
+  xcb_change_property(conn, XCB_PROP_MODE_REPLACE, root, atoms[ESETROOT_PMAP_ID], XCB_ATOM_PIXMAP, 32, 1, &background);
+  if (root_pixmap != XCB_PIXMAP_NONE)
+    xcb_free_pixmap(conn, root_pixmap);
+  root_pixmap = background;
+}
+
+static void set_touch_matrix(xcb_input_device_id_t device, const monitor_t *m) {
+  const float *r = m->rotation == XCB_RANDR_ROTATION_ROTATE_90  ? m90
+                 : m->rotation == XCB_RANDR_ROTATION_ROTATE_180 ? m180
+                 : m->rotation == XCB_RANDR_ROTATION_ROTATE_270 ? m270
+                 : m0;
+  const float fit[9] = {
+    (float)m->width / desktop_width, 0, (float)m->x / desktop_width,
+    0, (float)m->height / desktop_height, (float)m->y / desktop_height,
+    0, 0, 1
+  };
+  float matrix[9];
+  for (int i = 0; i < 3; i++)
+    for (int j = 0; j < 3; j++)
+      matrix[i * 3 + j] = fit[i * 3] * r[j] + fit[i * 3 + 1] * r[3 + j] + fit[i * 3 + 2] * r[6 + j];
+
+  xcb_input_xi_change_property(conn, device, XCB_PROP_MODE_REPLACE, 32, atoms[COORDINATE_TRANSFORMATION_MATRIX], atoms[FLOAT], 9, matrix);
+}
+
+static void update_touch_devices(void) {
+  monitor_t *target = primary_monitor();
+  if (!has_xi2 || !target || desktop_width <= 0 || desktop_height <= 0)
+    return;
+
+  xcb_input_xi_query_device_reply_t *r = xcb_input_xi_query_device_reply(conn, xcb_input_xi_query_device(conn, XCB_INPUT_DEVICE_ALL), NULL);
+  if (!r)
+    return;
+
+  xcb_input_xi_device_info_iterator_t it = xcb_input_xi_query_device_infos_iterator(r);
+  for (; it.rem; xcb_input_xi_device_info_next(&it)) {
+    if (it.data->type != XCB_INPUT_DEVICE_TYPE_SLAVE_POINTER)
+      continue;
+    xcb_input_device_class_iterator_t ci = xcb_input_xi_device_info_classes_iterator(it.data);
+    for (; ci.rem; xcb_input_device_class_next(&ci)) {
+      if (ci.data->type == XCB_INPUT_DEVICE_CLASS_TYPE_TOUCH && ((xcb_input_touch_class_t *)ci.data)->mode == XCB_INPUT_TOUCH_MODE_DIRECT) {
+        set_touch_matrix(it.data->deviceid, target);
         break;
       }
     }
-
-    if (found == -1) {
-      fprintf(stderr, "Xinerama screen %d (%dx%d+%d+%d) has no matching RandR monitor\n", i, info[i].width, info[i].height, info[i].x_org, info[i].y_org);
-      fflush(stderr);
-    }
-
-    ewmh_index_to_monitor[ewmh_index_count++] = found;
   }
-
-  free(screens_reply);
+  free(r);
 }
 
-static void query_xrandr(xcb_connection_t *conn, xcb_screen_t *screen) {
-  xcb_randr_get_screen_resources_current_cookie_t res_cookie = xcb_randr_get_screen_resources_current(conn, screen->root);
-  xcb_randr_get_screen_resources_current_reply_t *res_reply = xcb_randr_get_screen_resources_current_reply(conn, res_cookie, NULL);
-  if (!res_reply) {
-    fprintf(stderr, "Failed to get RandR screen resources\n");
-    fflush(stderr);
+static void apply_layout(void) {
+  log_layout();
+  move_offscreen_windows();
+  for (int i = 0; i < client_count; i++)
+    if (clients[i].fullscreen)
+      apply_fullscreen(&clients[i]);
+  restack();
+  draw_wallpaper();
+  update_touch_devices();
+  memcpy(previous_monitors, monitors, sizeof(monitors));
+  previous_monitor_count = monitor_count;
+}
+
+static void set_default_names(xcb_window_t w) {
+  const char *unnamed = "Unnamed";
+  xcb_get_property_reply_t *r = get_property(w, atoms[WM_NAME], XCB_GET_PROPERTY_TYPE_ANY, 1024);
+  if (r && r->type != XCB_NONE && r->value_len == 0)
+    xcb_change_property(conn, XCB_PROP_MODE_REPLACE, w, atoms[WM_NAME], XCB_ATOM_STRING, 8, strlen(unnamed), unnamed);
+  free(r);
+
+  r = get_property(w, atoms[NET_WM_NAME], atoms[UTF8_STRING], 1024);
+  if (r && r->value_len == 0)
+    xcb_change_property(conn, XCB_PROP_MODE_REPLACE, w, atoms[NET_WM_NAME], atoms[UTF8_STRING], 8, strlen(unnamed), unnamed);
+  free(r);
+}
+
+static void manage(xcb_window_t w, int already_mapped) {
+  client_t *c = find_client(w);
+  if (!c && !(c = create_client(w)))
+    return;
+
+  uint32_t mask = XCB_EVENT_MASK_FOCUS_CHANGE;
+  xcb_change_window_attributes(conn, w, XCB_CW_EVENT_MASK, &mask);
+  set_default_names(w);
+
+  c->dock = has_atom(w, atoms[NET_WM_WINDOW_TYPE], atoms[NET_WM_WINDOW_TYPE_DOCK]);
+  c->splash = has_atom(w, atoms[NET_WM_WINDOW_TYPE], atoms[NET_WM_WINDOW_TYPE_SPLASH]);
+  c->above = has_atom(w, atoms[NET_WM_STATE], atoms[NET_WM_STATE_ABOVE]);
+  load_fullscreen_monitors(c);
+
+  if (!c->dock && !c->splash && has_atom(w, atoms[NET_WM_STATE], atoms[NET_WM_STATE_FULLSCREEN]))
+    enter_fullscreen(c);
+  else
+    c->fullscreen = 0;
+
+  c->mapped = 1;
+  set_wm_state(w, 1);
+  update_client_list();
+  if (!already_mapped)
+    xcb_map_window(conn, w);
+
+  if (c->splash || c->dock) {
+    raise_window(w);
     return;
   }
+  if (already_mapped)
+    c->focus_order = ++focus_counter;
+  else
+    focus_client(c, 0);
+  restack();
+}
 
-  monitor_count = 0;
-  int num_outputs = xcb_randr_get_screen_resources_current_outputs_length(res_reply);
-  xcb_randr_output_t *outputs = xcb_randr_get_screen_resources_current_outputs(res_reply);
-  for (int i = 0; i < num_outputs; i++) {
-    if (monitor_count >= MAX_MONITORS)
-      break;
+static void unmanage(xcb_window_t w, int destroyed) {
+  client_t *c = find_client(w);
+  if (!c)
+    return;
 
-    xcb_randr_output_t output = outputs[i];
-    xcb_randr_get_output_info_reply_t *info_reply = xcb_randr_get_output_info_reply(conn, xcb_randr_get_output_info(conn, output, XCB_CURRENT_TIME), NULL);
-
-    if (!info_reply)
-      continue;
-
-    if (info_reply->connection != XCB_RANDR_CONNECTION_CONNECTED || info_reply->crtc == XCB_NONE) {
-      free(info_reply);
-      continue;
-    }
-
-    xcb_randr_crtc_t crtc = info_reply->crtc;
-    xcb_randr_get_crtc_info_reply_t *crtc_reply = xcb_randr_get_crtc_info_reply(conn, xcb_randr_get_crtc_info(conn, crtc, XCB_CURRENT_TIME), NULL);
-
-    if (!crtc_reply || crtc_reply->mode == XCB_NONE || crtc_reply->width <= 0 || crtc_reply->height <= 0) {
-      free(crtc_reply);
-      free(info_reply);
-      continue;
-    }
-
-    monitors[monitor_count].crtc = crtc;
-    monitors[monitor_count].output = output;
-    monitors[monitor_count].x = crtc_reply->x;
-    monitors[monitor_count].y = crtc_reply->y;
-    monitors[monitor_count].width = crtc_reply->width;
-    monitors[monitor_count].height = crtc_reply->height;
-    monitors[monitor_count].rotation = crtc_reply->rotation;
-    monitors[monitor_count].output_name[0] = '\0';
-    get_output_name(conn, output, monitors[monitor_count].output_name);
-
-    monitor_count++;
-
-    free(crtc_reply);
-    free(info_reply);
+  int was_active = w == active_window;
+  if (destroyed) {
+    remove_client(c);
+  } else {
+    if (!c->mapped)
+      return;
+    c->mapped = 0;
+    c->focus_order = 0;
+    set_wm_state(w, 0);
   }
-  free(res_reply);
+  update_client_list();
 
-  qsort(monitors, monitor_count, sizeof(monitors[0]), cmp_monitor_xy);
-
-  build_xinerama_map(conn);
-
-  real_total_width = 0;
-  real_total_height = 0;
-  for (int i = 0; i < monitor_count; i++) {
-    int monitor_right = monitors[i].x + monitors[i].width;
-    int monitor_bottom = monitors[i].y + monitors[i].height;
-    if (monitor_right > real_total_width)
-      real_total_width = monitor_right;
-    if (monitor_bottom > real_total_height)
-      real_total_height = monitor_bottom;
-  }
-  fprintf(stderr, "Total screen size: %dx%d\n", real_total_width, real_total_height);
-  fflush(stderr);
-
-  if (real_total_width == 0 || real_total_height == 0) {
-    fprintf(stderr, "Falling back to previous screen size: %dx%d\n", total_width, total_height);
-    fflush(stderr);
+  if (was_active) {
+    set_active(XCB_WINDOW_NONE);
+    focus_next();
   }
 }
 
-static void set_touch_device_matrix(xcb_connection_t *conn, xcb_input_device_id_t deviceid, monitor_t *monitor) {
-  int r = monitor->rotation;
-  xcb_input_xi_change_property(
-    conn,
-    deviceid,
-    XCB_PROP_MODE_REPLACE,
-    32,
-    atom_coordinate_transformation_matrix,
-    atom_float,
-    9,
-      r == XCB_RANDR_ROTATION_ROTATE_90  ? m90
-    : r == XCB_RANDR_ROTATION_ROTATE_180 ? m180
-    : r == XCB_RANDR_ROTATION_ROTATE_270 ? m270
-    : m0
-  );
-  xcb_flush(conn);
-}
-
-static void update_touch_devices(xcb_connection_t *conn) {
-  if (monitor_count == 0)
+static void handle_client_message(xcb_client_message_event_t *ev) {
+  xcb_window_t w = ev->window;
+  client_t *c = find_client(w);
+  if (ev->format != 32)
     return;
 
-  xcb_screen_iterator_t siter = xcb_setup_roots_iterator(xcb_get_setup(conn));
-  xcb_screen_t *screen = siter.data;
-  monitor_t *target = get_primary_monitor(conn, screen);
-  if (!target)
-    target = &monitors[0];
+  if (ev->type == atoms[NET_WM_STATE]) {
+    uint32_t action = ev->data.data32[0];
+    for (int i = 1; i <= 2; i++) {
+      xcb_atom_t state = ev->data.data32[i];
+      if (state != atoms[NET_WM_STATE_ABOVE] && state != atoms[NET_WM_STATE_FULLSCREEN])
+        continue;
 
-  xcb_input_xi_query_device_cookie_t cookie = xcb_input_xi_query_device(conn, XCB_INPUT_DEVICE_ALL);
-  xcb_input_xi_query_device_reply_t *reply = xcb_input_xi_query_device_reply(conn, cookie, NULL);
-  if (!reply)
-    return;
-
-  xcb_input_xi_device_info_iterator_t diter = xcb_input_xi_query_device_infos_iterator(reply);
-
-  while (diter.rem) {
-    xcb_input_device_id_t deviceid = diter.data->deviceid;
-    if (diter.data->type == XCB_INPUT_DEVICE_TYPE_SLAVE_POINTER) {
-      xcb_input_device_class_iterator_t class_iter = xcb_input_xi_device_info_classes_iterator(diter.data);
-      while (class_iter.rem) {
-        xcb_input_device_class_t *device_class = class_iter.data;
-        if (device_class->type == XCB_INPUT_DEVICE_CLASS_TYPE_TOUCH)
-          set_touch_device_matrix(conn, deviceid, target);
-        xcb_input_device_class_next(&class_iter);
+      if (!c || !c->mapped) {
+        int on = action == 1 || (action == 2 && !has_atom(w, atoms[NET_WM_STATE], state));
+        set_state_atom(w, state, on);
+      } else if (state == atoms[NET_WM_STATE_ABOVE]) {
+        c->above = action == 1 || (action == 2 && !c->above);
+        set_state_atom(w, state, c->above);
+        if (c->above)
+          raise_window(w);
+      } else if (!c->dock && !c->splash) {
+        if (action == 1 || (action == 2 && !c->fullscreen))
+          enter_fullscreen(c);
+        else
+          leave_fullscreen(c);
       }
     }
-    xcb_input_xi_device_info_next(&diter);
-  }
-
-  free(reply);
-}
-
-static monitor_t *resolve_monitor_by_name(const char *name) {
-  if (!name || !name[0])
-    return NULL;
-
-  for (int i = 0; i < monitor_count; i++) {
-    if (strcmp(monitors[i].output_name, name) == 0)
-      return &monitors[i];
-  }
-
-  return NULL;
-}
-
-static int fullscreen_bounds(monitor_t *ms[4], int *out_x, int *out_y, int *out_width, int *out_height) {
-  if (!ms[0] || !ms[1] || !ms[2] || !ms[3])
-    return -1;
-
-  int x1 = ms[0]->x;
-  int y1 = ms[0]->y;
-  int x2 = ms[0]->x + ms[0]->width;
-  int y2 = ms[0]->y + ms[0]->height;
-
-  for (int i = 1; i < 4; i++) {
-    if (ms[i]->x < x1)
-      x1 = ms[i]->x;
-    if (ms[i]->y < y1)
-      y1 = ms[i]->y;
-    if (ms[i]->x + ms[i]->width > x2)
-      x2 = ms[i]->x + ms[i]->width;
-    if (ms[i]->y + ms[i]->height > y2)
-      y2 = ms[i]->y + ms[i]->height;
-  }
-
-  if (x2 <= x1 || y2 <= y1)
-    return -1;
-
-  *out_x = x1;
-  *out_y = y1;
-  *out_width = x2 - x1;
-  *out_height = y2 - y1;
-  return 0;
-}
-
-static int calculate_fullscreen_geometry_names(const char names[4][OUTPUT_NAME_MAX], int *x1, int *y1, int *x2, int *y2) {
-  monitor_t *ms[4] = {
-    resolve_monitor_by_name(names[0]),
-    resolve_monitor_by_name(names[1]),
-    resolve_monitor_by_name(names[2]),
-    resolve_monitor_by_name(names[3])
-  };
-
-  int x, y, width, height;
-  if (fullscreen_bounds(ms, &x, &y, &width, &height) != 0)
-    return -1;
-
-  *x1 = x;
-  *y1 = y;
-  *x2 = x + width;
-  *y2 = y + height;
-
-  return 0;
-}
-
-static monitor_t *resolve_monitor_ref(int ref) {
-  if (ref < 0)
-    return NULL;
-
-  if (ref < ewmh_index_count) {
-    int j = ewmh_index_to_monitor[ref];
-    return (j >= 0 && j < monitor_count) ? &monitors[j] : NULL;
-  }
-
-  if (ref < monitor_count)
-    return &monitors[ref];
-
-  return NULL;
-}
-
-static int add_fullscreen_window(xcb_connection_t *conn, xcb_window_t window) {
-  if (fullscreen_count >= MAX_WINDOWS) {
-    fprintf(stderr, "Maximum number of fullscreen windows reached.\n");
-    fflush(stderr);
-    return -1;
-  }
-
-  xcb_get_geometry_cookie_t geom_cookie = xcb_get_geometry(conn, window);
-  xcb_get_geometry_reply_t *geom_reply = xcb_get_geometry_reply(conn, geom_cookie, NULL);
-  if (!geom_reply) {
-    fprintf(stderr, "Failed to get geometry for window 0x%08x.\n", window);
-    fflush(stderr);
-    return -1;
-  }
-
-  fs_windows[fullscreen_count].window = window;
-  fs_windows[fullscreen_count].original_geometry.x = geom_reply->x;
-  fs_windows[fullscreen_count].original_geometry.y = geom_reply->y;
-  fs_windows[fullscreen_count].original_geometry.width = geom_reply->width;
-  fs_windows[fullscreen_count].original_geometry.height = geom_reply->height;
-  fs_windows[fullscreen_count].has_monitors = 0;
-  fs_windows[fullscreen_count].is_general_fullscreen = 0;
-  fs_windows[fullscreen_count].is_monitor_fullscreen = 0;
-  for (int i = 0; i < 4; i++)
-    fs_windows[fullscreen_count].monitor_output_names[i][0] = '\0';
-  free(geom_reply);
-  fullscreen_count++;
-  return fullscreen_count - 1;
-}
-
-static void add_net_wm_state_atom(xcb_connection_t *conn, xcb_window_t win, xcb_atom_t add_atom) {
-  xcb_get_property_cookie_t c = xcb_get_property(conn, 0, win, atom_net_wm_state, XCB_ATOM_ATOM, 0, 32);
-  xcb_get_property_reply_t *r = xcb_get_property_reply(conn, c, NULL);
-
-  xcb_atom_t out[32];
-  int out_n = 0;
-  int found = 0;
-
-  if (r) {
-    int n = xcb_get_property_value_length(r) / sizeof(xcb_atom_t);
-    xcb_atom_t *atoms = (xcb_atom_t *)xcb_get_property_value(r);
-
-    for (int i = 0; i < n && out_n < 32; i++) {
-      out[out_n++] = atoms[i];
-      if (atoms[i] == add_atom)
-        found = 1;
+    restack();
+  } else if (ev->type == atoms[NET_WM_FULLSCREEN_MONITORS]) {
+    int32_t refs[4] = { ev->data.data32[0], ev->data.data32[1], ev->data.data32[2], ev->data.data32[3] };
+    LOG("_NET_WM_FULLSCREEN_MONITORS %d %d %d %d for 0x%08x", refs[0], refs[1], refs[2], refs[3], w);
+    xcb_change_property(conn, XCB_PROP_MODE_REPLACE, w, atoms[NET_WM_FULLSCREEN_MONITORS], XCB_ATOM_CARDINAL, 32, 4, refs);
+    if (c && c->mapped && !c->dock && !c->splash) {
+      set_fullscreen_monitors(c, refs);
+      if (c->fullscreen) {
+        apply_fullscreen(c);
+        restack();
+      }
     }
+  } else if (ev->type == atoms[NET_ACTIVE_WINDOW]) {
+    if (!c || !c->mapped || !is_viewable(w))
+      return;
+    raise_window(w);
+    focus_client(c, ev->data.data32[1]);
+    restack();
+  } else if (ev->type == atoms[NET_CLOSE_WINDOW]) {
+    if (c && (c->dock || c->splash))
+      return;
+    if (has_atom(w, atoms[WM_PROTOCOLS], atoms[WM_DELETE_WINDOW])) {
+      xcb_client_message_event_t msg;
+      memset(&msg, 0, sizeof(msg));
+      msg.response_type = XCB_CLIENT_MESSAGE;
+      msg.window = w;
+      msg.type = atoms[WM_PROTOCOLS];
+      msg.format = 32;
+      msg.data.data32[0] = atoms[WM_DELETE_WINDOW];
+      msg.data.data32[1] = ev->data.data32[0] ? ev->data.data32[0] : XCB_CURRENT_TIME;
+      xcb_send_event(conn, 0, w, XCB_EVENT_MASK_NO_EVENT, (const char *)&msg);
+    } else {
+      xcb_kill_client(conn, w);
+    }
+  }
+}
+
+static void handle_configure_request(xcb_configure_request_event_t *ev) {
+  client_t *c = find_client(ev->window);
+  int fullscreen = c && c->fullscreen;
+  static const uint16_t fields[] = {
+    XCB_CONFIG_WINDOW_X, XCB_CONFIG_WINDOW_Y, XCB_CONFIG_WINDOW_WIDTH, XCB_CONFIG_WINDOW_HEIGHT,
+    XCB_CONFIG_WINDOW_BORDER_WIDTH, XCB_CONFIG_WINDOW_SIBLING, XCB_CONFIG_WINDOW_STACK_MODE
+  };
+  uint32_t requested[] = {
+    (uint32_t)(int32_t)ev->x, (uint32_t)(int32_t)ev->y, ev->width, ev->height,
+    ev->border_width, ev->sibling, ev->stack_mode
+  };
+  uint32_t values[7];
+  uint16_t mask = 0;
+  int n = 0;
+
+  for (int i = 0; i < 7; i++) {
+    if (!(ev->value_mask & fields[i]) || (fullscreen && i < 5))
+      continue;
+    mask |= fields[i];
+    values[n++] = requested[i];
+  }
+  if (mask)
+    xcb_configure_window(conn, ev->window, mask, values);
+
+  if (fullscreen) {
+    xcb_get_geometry_reply_t *g = get_geometry(ev->window);
+    if (g) {
+      send_configure_notify(ev->window, g->x, g->y, g->width, g->height, g->border_width);
+      free(g);
+    }
+  }
+  if ((mask & XCB_CONFIG_WINDOW_STACK_MODE) && !(c && (c->dock || c->above)))
+    restack();
+}
+
+static void handle_focus_in(xcb_focus_in_event_t *ev) {
+  if (ev->mode != XCB_NOTIFY_MODE_NORMAL || ev->detail == XCB_NOTIFY_DETAIL_POINTER ||
+      ev->detail == XCB_NOTIFY_DETAIL_POINTER_ROOT || ev->detail == XCB_NOTIFY_DETAIL_NONE)
+    return;
+
+  client_t *c = find_client(ev->event);
+  if (!c || !focusable(c) || ev->event == active_window)
+    return;
+  c->focus_order = ++focus_counter;
+  set_active(ev->event);
+}
+
+static void handle_focus_out(xcb_focus_out_event_t *ev) {
+  if (ev->mode != XCB_NOTIFY_MODE_NORMAL || ev->detail == XCB_NOTIFY_DETAIL_INFERIOR || ev->detail == XCB_NOTIFY_DETAIL_POINTER ||
+      ev->detail == XCB_NOTIFY_DETAIL_POINTER_ROOT || ev->detail == XCB_NOTIFY_DETAIL_NONE || ev->event != active_window)
+    return;
+
+  xcb_get_input_focus_reply_t *f = xcb_get_input_focus_reply(conn, xcb_get_input_focus(conn), NULL);
+  if (!f)
+    return;
+  xcb_window_t now = f->focus;
+  free(f);
+
+  if (now == XCB_NONE || now == XCB_INPUT_FOCUS_POINTER_ROOT || now == root) {
+    client_t *c = find_client(ev->event);
+    if (c && !is_viewable(c->window))
+      c->focus_order = 0;
+    focus_next();
+  }
+}
+
+static long long now_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void handle_randr_event(xcb_generic_event_t *event) {
+  uint8_t type = event->response_type & ~0x80;
+  if (type == randr_event_base + XCB_RANDR_NOTIFY) {
+    uint8_t sub = ((xcb_randr_notify_event_t *)event)->subCode;
+    if (sub != XCB_RANDR_NOTIFY_CRTC_CHANGE && sub != XCB_RANDR_NOTIFY_OUTPUT_CHANGE)
+      return;
+  }
+  query_monitors();
+  if (monitor_count > 0 && layout_changed()) {
+    apply_layout();
+    pack_at = now_ms() + 500;
+  }
+}
+
+static void handle_event(xcb_generic_event_t *ev) {
+  uint8_t type = ev->response_type & ~0x80;
+
+  if (type == 0) {
+    xcb_generic_error_t *e = (xcb_generic_error_t *)ev;
+    if (e->error_code != XCB_WINDOW)
+      LOG("X error %d (major %d, minor %d, resource 0x%08x)", e->error_code, e->major_code, e->minor_code, e->resource_id);
+  } else if (type == randr_event_base + XCB_RANDR_SCREEN_CHANGE_NOTIFY || type == randr_event_base + XCB_RANDR_NOTIFY) {
+    handle_randr_event(ev);
+  } else if (type == XCB_GE_GENERIC) {
+    xcb_ge_generic_event_t *ge = (xcb_ge_generic_event_t *)ev;
+    if (has_xi2 && ge->extension == xinput_opcode && ge->event_type == XCB_INPUT_HIERARCHY &&
+        (((xcb_input_hierarchy_event_t *)ev)->flags & (XCB_INPUT_HIERARCHY_MASK_SLAVE_ADDED | XCB_INPUT_HIERARCHY_MASK_SLAVE_REMOVED | XCB_INPUT_HIERARCHY_MASK_DEVICE_ENABLED)))
+      update_touch_devices();
+  } else if (type == XCB_MAP_REQUEST) {
+    manage(((xcb_map_request_event_t *)ev)->window, 0);
+  } else if (type == XCB_UNMAP_NOTIFY) {
+    unmanage(((xcb_unmap_notify_event_t *)ev)->window, 0);
+  } else if (type == XCB_DESTROY_NOTIFY) {
+    unmanage(((xcb_destroy_notify_event_t *)ev)->window, 1);
+  } else if (type == XCB_CONFIGURE_REQUEST) {
+    handle_configure_request((xcb_configure_request_event_t *)ev);
+  } else if (type == XCB_CLIENT_MESSAGE) {
+    handle_client_message((xcb_client_message_event_t *)ev);
+  } else if (type == XCB_FOCUS_IN) {
+    handle_focus_in((xcb_focus_in_event_t *)ev);
+  } else if (type == XCB_FOCUS_OUT) {
+    handle_focus_out((xcb_focus_out_event_t *)ev);
+  }
+}
+
+
+static void watch_wallpaper(const char *path) {
+  snprintf(wallpaper_path, sizeof(wallpaper_path), "%s", path);
+  snprintf(wallpaper_dir, sizeof(wallpaper_dir), "%s", path);
+  char *slash = strrchr(wallpaper_dir, '/');
+  if (slash) {
+    wallpaper_file = wallpaper_path + (slash - wallpaper_dir) + 1;
+    slash[slash == wallpaper_dir ? 1 : 0] = '\0';
+  } else {
+    wallpaper_file = wallpaper_path;
+    strcpy(wallpaper_dir, ".");
+  }
+
+  wallpaper_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+  if (wallpaper_fd >= 0 && inotify_add_watch(wallpaper_fd, wallpaper_dir, IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_MOVED_FROM) < 0) {
+    close(wallpaper_fd);
+    wallpaper_fd = -1;
+  }
+  if (wallpaper_fd < 0)
+    LOG("Cannot watch %s (%s); wallpaper will not reload", wallpaper_dir, strerror(errno));
+}
+
+static int wallpaper_changed(void) {
+  char buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
+  int changed = 0;
+  ssize_t len;
+
+  while ((len = read(wallpaper_fd, buf, sizeof(buf))) > 0) {
+    for (char *p = buf; p < buf + len; ) {
+      struct inotify_event *ev = (struct inotify_event *)p;
+      p += sizeof(*ev) + ev->len;
+      if (ev->mask & IN_IGNORED) {
+        LOG("Wallpaper directory %s is gone; wallpaper will not reload", wallpaper_dir);
+        close(wallpaper_fd);
+        wallpaper_fd = -1;
+        return changed;
+      }
+      if (!ev->len || strcmp(ev->name, wallpaper_file) != 0)
+        continue;
+      if (ev->mask & (IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE))
+        changed = 1;
+      else
+        LOG("Wallpaper file removed; keeping the current image");
+    }
+  }
+  return changed;
+}
+
+static xcb_generic_event_t *wait_for_event(void) {
+  static long long reload_at = -1;
+  int xfd = xcb_get_file_descriptor(conn);
+
+  for (;;) {
+    xcb_generic_event_t *ev = xcb_poll_for_event(conn);
+    if (ev)
+      return ev;
+    if (xcb_connection_has_error(conn))
+      return NULL;
+
+    int timeout = -1;
+    long long next = reload_at < 0 ? pack_at : pack_at < 0 ? reload_at : reload_at < pack_at ? reload_at : pack_at;
+    if (next >= 0) {
+      long long left = next - now_ms();
+      timeout = left > 0 ? (int)left : 0;
+    }
+
+    struct pollfd fds[2] = { { .fd = xfd, .events = POLLIN }, { .fd = wallpaper_fd, .events = POLLIN } };
+    int nfds = wallpaper_fd >= 0 ? 2 : 1;
+    if (poll(fds, nfds, timeout) < 0 && errno != EINTR) {
+      LOG("poll failed: %s", strerror(errno));
+      return NULL;
+    }
+
+    if (nfds == 2 && (fds[1].revents & POLLIN) && wallpaper_changed())
+      reload_at = now_ms() + 250;
+
+    if (pack_at >= 0 && now_ms() >= pack_at) {
+      pack_at = -1;
+      if (only_sizes_changed())
+        pack_monitors();
+      remember_settled_layout();
+      xcb_flush(conn);
+    }
+
+    if (reload_at >= 0 && now_ms() >= reload_at) {
+      reload_at = -1;
+      if (load_wallpaper(wallpaper_path)) {
+        LOG("Wallpaper reloaded from %s (%dx%d)", wallpaper_path, wallpaper_width, wallpaper_height);
+        draw_wallpaper();
+      }
+      xcb_flush(conn);
+    }
+  }
+}
+
+static int extension_present(xcb_extension_t *ext) {
+  const xcb_query_extension_reply_t *r = xcb_get_extension_data(conn, ext);
+  return r && r->present;
+}
+
+static void setup(void) {
+  xcb_intern_atom_cookie_t cookies[ATOM_COUNT];
+  for (int i = 0; i < ATOM_COUNT; i++)
+    cookies[i] = xcb_intern_atom(conn, 0, strlen(atom_names[i]), atom_names[i]);
+  for (int i = 0; i < ATOM_COUNT; i++) {
+    xcb_intern_atom_reply_t *r = xcb_intern_atom_reply(conn, cookies[i], NULL);
+    atoms[i] = r ? r->atom : XCB_ATOM_NONE;
     free(r);
   }
 
-  if (!found && out_n < 32)
-    out[out_n++] = add_atom;
+  support_window = xcb_generate_id(conn);
+  uint32_t override_redirect = 1;
+  xcb_create_window(conn, 0, support_window, root, -1, -1, 1, 1, 0, XCB_WINDOW_CLASS_INPUT_ONLY, XCB_COPY_FROM_PARENT, XCB_CW_OVERRIDE_REDIRECT, &override_redirect);
+  xcb_change_property(conn, XCB_PROP_MODE_REPLACE, root, atoms[NET_SUPPORTING_WM_CHECK], XCB_ATOM_WINDOW, 32, 1, &support_window);
+  xcb_change_property(conn, XCB_PROP_MODE_REPLACE, support_window, atoms[NET_SUPPORTING_WM_CHECK], XCB_ATOM_WINDOW, 32, 1, &support_window);
+  xcb_change_property(conn, XCB_PROP_MODE_REPLACE, root, atoms[NET_SUPPORTED], XCB_ATOM_ATOM, 32, NET_SUPPORTED, atoms);
+  xcb_change_property(conn, XCB_PROP_MODE_REPLACE, support_window, atoms[WM_NAME], XCB_ATOM_STRING, 8, 5, "SinWM");
+  xcb_change_property(conn, XCB_PROP_MODE_REPLACE, support_window, atoms[NET_WM_NAME], atoms[UTF8_STRING], 8, 5, "SinWM");
+  xcb_change_property(conn, XCB_PROP_MODE_REPLACE, support_window, atoms[WM_CLASS], XCB_ATOM_STRING, 8, sizeof("sinwm\0SinWM"), "sinwm\0SinWM");
+  xcb_delete_property(conn, root, atoms[NET_ACTIVE_WINDOW]);
+  update_client_list();
 
-  xcb_change_property(conn, XCB_PROP_MODE_REPLACE, win, atom_net_wm_state, XCB_ATOM_ATOM, 32, out_n, out);
-}
+  xcb_pixmap_t pm = xcb_generate_id(conn);
+  xcb_cursor_t cursor = xcb_generate_id(conn);
+  xcb_gcontext_t gc = xcb_generate_id(conn);
+  uint32_t zero = 0;
+  xcb_create_pixmap(conn, 1, pm, root, 1, 1);
+  xcb_create_gc(conn, gc, pm, XCB_GC_FOREGROUND, &zero);
+  xcb_poly_fill_rectangle(conn, pm, gc, 1, &(xcb_rectangle_t){ 0, 0, 1, 1 });
+  xcb_free_gc(conn, gc);
+  xcb_create_cursor(conn, cursor, pm, pm, 0, 0, 0, 0, 0, 0, 0, 0);
+  xcb_free_pixmap(conn, pm);
+  xcb_change_window_attributes(conn, root, XCB_CW_CURSOR, &cursor);
+  xcb_free_cursor(conn, cursor);
 
-static void remove_net_wm_state_atom(xcb_connection_t *conn, xcb_window_t win, xcb_atom_t remove_atom) {
-  xcb_get_property_cookie_t c = xcb_get_property(conn, 0, win, atom_net_wm_state, XCB_ATOM_ATOM, 0, 32);
-  xcb_get_property_reply_t *r = xcb_get_property_reply(conn, c, NULL);
-  if (!r) return;
-
-  int n = xcb_get_property_value_length(r) / sizeof(xcb_atom_t);
-  xcb_atom_t *atoms = (xcb_atom_t *)xcb_get_property_value(r);
-
-  xcb_atom_t out[32];
-  int out_n = 0;
-  for (int i = 0; i < n && out_n < 32; i++) {
-    if (atoms[i] != remove_atom)
-      out[out_n++] = atoms[i];
+  if (extension_present(&xcb_xfixes_id)) {
+    free(xcb_xfixes_query_version_reply(conn, xcb_xfixes_query_version(conn, 4, 0), NULL));
+    xcb_xfixes_hide_cursor(conn, root);
   }
 
-  if (out_n == 0)
-    xcb_delete_property(conn, win, atom_net_wm_state);
-  else
-    xcb_change_property(conn, XCB_PROP_MODE_REPLACE, win, atom_net_wm_state, XCB_ATOM_ATOM, 32, out_n, out);
-
-  free(r);
-}
-
-static void remove_fullscreen_window(xcb_connection_t *conn, xcb_window_t window) {
-  int index = -1;
-  for (int i = 0; i < fullscreen_count; i++) {
-    if (fs_windows[i].window == window) {
-      index = i;
-      break;
-    }
+  xcb_set_screen_saver(conn, 0, 0, XCB_BLANKING_NOT_PREFERRED, XCB_EXPOSURES_ALLOWED);
+  if (extension_present(&xcb_dpms_id)) {
+    free(xcb_dpms_get_version_reply(conn, xcb_dpms_get_version(conn, 1, 1), NULL));
+    xcb_dpms_disable(conn);
   }
-  if (index != -1) {
-    remove_net_wm_state_atom(conn, window, atom_net_wm_state_fullscreen);
-    uint32_t values[] = {
-      fs_windows[index].original_geometry.x,
-      fs_windows[index].original_geometry.y,
-      fs_windows[index].original_geometry.width,
-      fs_windows[index].original_geometry.height
-    };
-    uint16_t mask = XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y |
-                    XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT;
-    xcb_configure_window(conn, window, mask, values);
 
-    send_configure_notify(conn, window, fs_windows[index].original_geometry.x, fs_windows[index].original_geometry.y, fs_windows[index].original_geometry.width, fs_windows[index].original_geometry.height);
-
-    fs_windows[index].is_general_fullscreen = 0;
-    fs_windows[index].is_monitor_fullscreen = 0;
-
-    for (int i = index; i < fullscreen_count - 1; i++)
-      fs_windows[i] = fs_windows[i + 1];
-    fullscreen_count--;
+  if (extension_present(&xcb_input_id)) {
+    xcb_input_xi_query_version_reply_t *v = xcb_input_xi_query_version_reply(conn, xcb_input_xi_query_version(conn, 2, 2), NULL);
+    has_xi2 = v && v->major_version >= 2;
+    free(v);
+  }
+  if (has_xi2) {
+    xinput_opcode = xcb_get_extension_data(conn, &xcb_input_id)->major_opcode;
+    struct { xcb_input_event_mask_t head; uint32_t mask; } evmask = { { XCB_INPUT_DEVICE_ALL, 1 }, XCB_INPUT_XI_EVENT_MASK_HIERARCHY };
+    xcb_input_xi_select_events(conn, root, 1, &evmask.head);
+  } else {
+    LOG("XInput 2 is not available; touch calibration disabled");
   }
 }
 
-static int window_supports_wm_delete(xcb_connection_t *conn, xcb_window_t window) {
-  xcb_get_property_cookie_t c = xcb_get_property(conn, 0, window, atom_wm_protocols, XCB_ATOM_ATOM, 0, 8);
-  xcb_get_property_reply_t *r = xcb_get_property_reply(conn, c, NULL);
-
-  if (!r)
-    return 0;
-
-  int n = xcb_get_property_value_length(r) / sizeof(xcb_atom_t);
-  xcb_atom_t *atoms = (xcb_atom_t *)xcb_get_property_value(r);
-
-  int supports = 0;
-  for (int i = 0; i < n; i++) {
-    if (atoms[i] == atom_wm_delete_window) {
-      supports = 1;
-      break;
-    }
-  }
-
-  free(r);
-  return supports;
-}
-
-static int window_is_splash(xcb_connection_t *conn, xcb_window_t window) {
-  xcb_get_property_cookie_t c =
-    xcb_get_property(conn, 0,
-      window,
-      atom_net_wm_window_type,
-      XCB_ATOM_ATOM,
-      0, 8);
-
-  xcb_get_property_reply_t *r =
-    xcb_get_property_reply(conn, c, NULL);
-
-  if (!r)
-    return 0;
-
-  int n = xcb_get_property_value_length(r) / sizeof(xcb_atom_t);
-  xcb_atom_t *atoms = (xcb_atom_t *)xcb_get_property_value(r);
-
-  int is_splash = 0;
-  for (int i = 0; i < n; i++) {
-    if (atoms[i] == atom_net_wm_window_type_splash) {
-      is_splash = 1;
-      break;
-    }
-  }
-
-  free(r);
-  return is_splash;
-}
-
-static void send_wm_delete(xcb_connection_t *conn, xcb_window_t window) {
-  xcb_client_message_event_t ev;
-  memset(&ev, 0, sizeof(ev));
-  ev.response_type = XCB_CLIENT_MESSAGE;
-  ev.window = window;
-  ev.type = atom_wm_protocols;
-  ev.format = 32;
-  ev.data.data32[0] = atom_wm_delete_window;
-  ev.data.data32[1] = XCB_CURRENT_TIME;
-  xcb_send_event(conn, 0, window, XCB_EVENT_MASK_NO_EVENT, (char *)&ev);
-  xcb_flush(conn);
-}
-
-static int window_is_dock(xcb_connection_t *conn, xcb_window_t window) {
-  xcb_get_property_cookie_t c = xcb_get_property(conn, 0, window, atom_net_wm_window_type, XCB_ATOM_ATOM, 0, 8);
-  xcb_get_property_reply_t *r = xcb_get_property_reply(conn, c, NULL);
-
-  if (!r)
-    return 0;
-
-  int n = xcb_get_property_value_length(r) / sizeof(xcb_atom_t);
-  xcb_atom_t *atoms = (xcb_atom_t *)xcb_get_property_value(r);
-
-  int is_dock = 0;
-  for (int i = 0; i < n; i++) {
-    if (atoms[i] == atom_net_wm_window_type_dock) {
-      is_dock = 1;
-      break;
-    }
-  }
-
-  free(r);
-  return is_dock;
-}
-
-static void adjust_windows_within_bounds(xcb_connection_t *conn, xcb_screen_t *screen) {
-  xcb_query_tree_cookie_t tree_cookie = xcb_query_tree(conn, screen->root);
-  xcb_query_tree_reply_t *tree_reply = xcb_query_tree_reply(conn, tree_cookie, NULL);
-  if (!tree_reply) {
-    fprintf(stderr, "Failed to query window tree.\n");
-    fflush(stderr);
+static void adopt_existing_windows(void) {
+  xcb_query_tree_reply_t *tree = xcb_query_tree_reply(conn, xcb_query_tree(conn, root), NULL);
+  if (!tree)
     return;
-  }
 
-  monitor_t *primary = get_primary_monitor(conn, screen);
-  if (!primary)
-    primary = (monitor_count > 0) ? &monitors[0] : NULL;
-
-  int len = xcb_query_tree_children_length(tree_reply);
-  xcb_window_t *children = xcb_query_tree_children(tree_reply);
-
+  xcb_window_t *children = xcb_query_tree_children(tree);
+  int len = xcb_query_tree_children_length(tree), adopted = 0;
   for (int i = 0; i < len; i++) {
-    xcb_window_t child = children[i];
-
-    if (is_fullscreen_window(child))
-      continue;
-
-    xcb_get_geometry_cookie_t geom_cookie = xcb_get_geometry(conn, child);
-    xcb_get_geometry_reply_t *geom_reply = xcb_get_geometry_reply(conn, geom_cookie, NULL);
-    if (!geom_reply)
-      continue;
-
-    if (window_is_dock(conn, child) || window_is_splash(conn, child)) {
-      free(geom_reply);
-      continue;
-    };
-
-    xcb_get_window_attributes_reply_t *attr = xcb_get_window_attributes_reply(conn, xcb_get_window_attributes(conn, child), NULL);
-
-    if (!attr || attr->override_redirect) {
-      free(attr);
-      free(geom_reply);
-      continue;
+    if (children[i] != support_window && is_viewable(children[i])) {
+      manage(children[i], 1);
+      adopted++;
     }
-    free(attr);
-
-    int window_x = geom_reply->x;
-    int window_y = geom_reply->y;
-    int window_width = geom_reply->width;
-    int window_height = geom_reply->height;
-
-    int window_right = window_x + window_width;
-    int window_bottom = window_y + window_height;
-
-    int on_screen = 0;
-
-    for (int j = 0; j < monitor_count; j++) {
-      int monitor_x = monitors[j].x;
-      int monitor_y = monitors[j].y;
-      int monitor_right = monitor_x + monitors[j].width;
-      int monitor_bottom = monitor_y + monitors[j].height;
-
-      if (window_right > monitor_x && window_x < monitor_right && window_bottom > monitor_y && window_y < monitor_bottom) {
-        on_screen = 1;
-        break;
-      }
-    }
-
-    if (!on_screen) {
-      if (!primary) {
-        free(geom_reply);
-        continue;
-      }
-
-      int new_x = primary->x;
-      int new_y = primary->y;
-
-      if (window_width > primary->width)
-        window_width = primary->width;
-      if (window_height > primary->height)
-        window_height = primary->height;
-
-      uint32_t values[] = { new_x, new_y, window_width, window_height };
-      uint16_t mask = XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y | XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT;
-      xcb_configure_window(conn, child, mask, values);
-      send_configure_notify(conn, child, new_x, new_y, window_width, window_height);
-    }
-
-    free(geom_reply);
   }
+  free(tree);
 
-  free(tree_reply);
-  xcb_flush(conn);
-}
-
-static void handle_client_message(xcb_connection_t *conn, xcb_client_message_event_t *cm, xcb_screen_t *screen) {
-  if (cm->type == atom_net_wm_state) {
-    xcb_atom_t atom1 = cm->data.data32[1];
-    xcb_atom_t atom2 = cm->data.data32[2];
-    int action = cm->data.data32[0];
-
-    if (atom1 == atom_net_wm_state_above || atom2 == atom_net_wm_state_above) {
-      if (action == 1) {
-        uint32_t values[] = { XCB_STACK_MODE_ABOVE };
-        xcb_configure_window(conn, cm->window, XCB_CONFIG_WINDOW_STACK_MODE, values);
-        add_net_wm_state_atom(conn, cm->window, atom_net_wm_state_above);
-        add_to_always_on_top(cm->window);
-      } else if (action == 0) {
-        remove_net_wm_state_atom(conn, cm->window, atom_net_wm_state_above);
-        remove_from_always_on_top(cm->window);
-      } else if (action == 2) {
-        if (is_always_on_top(cm->window)) {
-          remove_net_wm_state_atom(conn, cm->window, atom_net_wm_state_above);
-          remove_from_always_on_top(cm->window);
-        } else {
-          uint32_t values[] = { XCB_STACK_MODE_ABOVE };
-          xcb_configure_window(conn, cm->window, XCB_CONFIG_WINDOW_STACK_MODE, values);
-          add_net_wm_state_atom(conn, cm->window, atom_net_wm_state_above);
-          add_to_always_on_top(cm->window);
-        }
-      }
-    }
-
-    if (window_is_dock(conn, cm->window) || window_is_splash(conn, cm->window))
-      return;
-
-    if (atom1 == atom_net_wm_state_fullscreen || atom2 == atom_net_wm_state_fullscreen) {
-      int index = -1;
-      for (int i = 0; i < fullscreen_count; i++) {
-        if (fs_windows[i].window == cm->window) {
-          index = i;
-          break;
-        }
-      }
-
-      int is_monitor_fullscreen = (index != -1) ? fs_windows[index].is_monitor_fullscreen : 0;
-      if (is_monitor_fullscreen)
-        return;
-
-      if (action == 1 || (action == 2 && index == -1)) {
-        if (index == -1) {
-          index = add_fullscreen_window(conn, cm->window);
-          if (index == -1) {
-            return;
-          }
-        }
-        fs_windows[index].is_general_fullscreen = 1;
-
-        xcb_get_geometry_cookie_t geom_cookie = xcb_get_geometry(conn, cm->window);
-        xcb_get_geometry_reply_t *geom_reply = xcb_get_geometry_reply(conn, geom_cookie, NULL);
-        monitor_t *target_monitor = NULL;
-        if (geom_reply) {
-          for (int i = 0; i < monitor_count; i++) {
-            if (geom_reply->x >= monitors[i].x && geom_reply->x < monitors[i].x + monitors[i].width &&
-                geom_reply->y >= monitors[i].y && geom_reply->y < monitors[i].y + monitors[i].height) {
-              target_monitor = &monitors[i];
-              break;
-            }
-          }
-          free(geom_reply);
-        }
-        if (!target_monitor && monitor_count > 0)
-          target_monitor = &monitors[0];
-
-        if (target_monitor) {
-          uint32_t x = target_monitor->x;
-          uint32_t y = target_monitor->y;
-          uint32_t width = target_monitor->width;
-          uint32_t height = target_monitor->height;
-
-          uint32_t values[] = { x, y, width, height };
-          uint16_t mask = XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y | XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT;
-          xcb_configure_window(conn, cm->window, mask, values);
-          send_configure_notify(conn, cm->window, (int)x, (int)y, (int)width, (int)height);
-          add_net_wm_state_atom(conn, cm->window, atom_net_wm_state_fullscreen);
-        }
-      } else if (action == 0 || (action == 2 && index != -1)) {
-        if (index != -1)
-          remove_fullscreen_window(conn, cm->window);
-      }
-    }
-
-    xcb_flush(conn);
-  } else if (cm->type == atom_net_active_window) {
-    xcb_window_t target = cm->window;
-    if (target == XCB_WINDOW_NONE || target == screen->root)
-      return;
-
-    xcb_timestamp_t timestamp = cm->data.data32[1];
-    xcb_get_window_attributes_reply_t *attr = xcb_get_window_attributes_reply(conn, xcb_get_window_attributes(conn, target), NULL);
-
-    if (!attr)
-      return;
-
-    if (attr->map_state != XCB_MAP_STATE_VIEWABLE || attr->override_redirect) {
-      free(attr);
-      return;
-    }
-    free(attr);
-
-    uint32_t stack[] = { XCB_STACK_MODE_ABOVE };
-    xcb_configure_window(conn, target, XCB_CONFIG_WINDOW_STACK_MODE, stack);
-    set_input_focus_ts(conn, target, timestamp);
-  } else if (cm->type == atom_net_wm_fullscreen_monitors) {
-    int xs[4];
-    xs[0] = cm->data.data32[0];
-    xs[1] = cm->data.data32[1];
-    xs[2] = cm->data.data32[2];
-    xs[3] = cm->data.data32[3];
-
-    if (xs[0] == -1 && xs[1] == -1 && xs[2] == -1 && xs[3] == -1) {
-      uint32_t values[] = { 0, 0, total_width, total_height };
-      uint16_t mask = XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y | XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT;
-
-      xcb_configure_window(conn, cm->window, mask, values);
-      send_configure_notify(conn, cm->window, 0, 0, total_width, total_height);
-
-      add_net_wm_state_atom(conn, cm->window, atom_net_wm_state_fullscreen);
-
-      int index = -1;
-      for (int i = 0; i < fullscreen_count; i++) {
-        if (fs_windows[i].window == cm->window) {
-          index = i;
-          break;
-        }
-      }
-
-      if (index == -1)
-        index = add_fullscreen_window(conn, cm->window);
-
-      if (index != -1) {
-        fs_windows[index].has_monitors = 0;
-        fs_windows[index].is_general_fullscreen = 1;
-        fs_windows[index].is_monitor_fullscreen = 0;
-      }
-
-      xcb_flush(conn);
-      return;
-    }
-
-    monitor_t *mtop    = resolve_monitor_ref(xs[0]);
-    monitor_t *mbottom = resolve_monitor_ref(xs[1]);
-    monitor_t *mleft   = resolve_monitor_ref(xs[2]);
-    monitor_t *mright  = resolve_monitor_ref(xs[3]);
-
-    if (!mtop || !mbottom || !mleft || !mright)
-      return;
-
-    monitor_t *ms[4] = { mtop, mbottom, mleft, mright };
-    int fs_x, fs_y, fs_width, fs_height;
-
-    if (fullscreen_bounds(ms, &fs_x, &fs_y, &fs_width, &fs_height) != 0) {
-      fprintf(stderr, "Degenerate fullscreen monitor set (%d %d %d %d)\n", xs[0], xs[1], xs[2], xs[3]);
-      fflush(stderr);
-      return;
-    }
-
-    uint32_t values[] = { (uint32_t)fs_x, (uint32_t)fs_y, (uint32_t)fs_width, (uint32_t)fs_height };
-    uint16_t mask = XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y | XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT;
-
-    xcb_configure_window(conn, cm->window, mask, values);
-    send_configure_notify(conn, cm->window, fs_x, fs_y, fs_width, fs_height);
-
-    add_net_wm_state_atom(conn, cm->window,atom_net_wm_state_fullscreen);
-
-    int index = -1;
-    for (int i = 0; i < fullscreen_count; i++) {
-      if (fs_windows[i].window == cm->window) {
-        index = i;
-        break;
-      }
-    }
-
-    if (index == -1)
-      index = add_fullscreen_window(conn, cm->window);
-
-    if (index != -1) {
-      for (int i = 0; i < 4; i++) {
-        strncpy(fs_windows[index].monitor_output_names[i], ms[i]->output_name, OUTPUT_NAME_MAX - 1);
-        fs_windows[index].monitor_output_names[i][OUTPUT_NAME_MAX - 1] = '\0';
-      }
-
-      fs_windows[index].has_monitors = 1;
-      fs_windows[index].is_monitor_fullscreen = 1;
-      fs_windows[index].is_general_fullscreen = 0;
-    }
-
-    xcb_flush(conn);
-  } else if (cm->type == atom_net_close_window) {
-    if (window_is_dock(conn, cm->window) || window_is_splash(conn, cm->window))
-      return;
-
-    xcb_window_t target = cm->window;
-    if (window_supports_wm_delete(conn, target))
-      send_wm_delete(conn, target);
-    else
-      xcb_kill_client(conn, target);
-
-    xcb_flush(conn);
-    return;
+  if (adopted) {
+    LOG("Adopted %d existing window(s)", adopted);
+    focus_next();
   }
 }
 
-static void handle_destroy_notify(xcb_connection_t *conn, xcb_destroy_notify_event_t *ev, xcb_screen_t *screen) {
-    xcb_window_t window = ev->window;
-
-    if (is_always_on_top(window))
-      remove_from_always_on_top(window);
-
-    if (is_fullscreen_window(window))
-      remove_fullscreen_window(conn, window);
-
-    int was_active = (window == active_window);
-    remove_focus(window);
-    if (was_active) {
-      active_window = XCB_WINDOW_NONE;
-      remove_net_active_window(conn);
-      xcb_window_t new_focus = get_top_focus();
-      if (new_focus != XCB_WINDOW_NONE)
-        set_input_focus(conn, new_focus);
-    }
-    xcb_flush(conn);
-}
-
-static void handle_map_request(xcb_connection_t *conn, xcb_map_request_event_t *ev) {
-  uint32_t values[] = { XCB_EVENT_MASK_PROPERTY_CHANGE | XCB_EVENT_MASK_FOCUS_CHANGE };
-  xcb_change_window_attributes(conn, ev->window, XCB_CW_EVENT_MASK, values);
-  xcb_map_window(conn, ev->window);
-
-  xcb_icccm_get_text_property_reply_t prop;
-  if (xcb_icccm_get_wm_name_reply(conn, xcb_icccm_get_wm_name(conn, ev->window), &prop, NULL)) {
-    if (prop.name_len == 0) {
-      const char *default_name = "Unnamed";
-      xcb_change_property(conn, XCB_PROP_MODE_REPLACE, ev->window, atom_wm_name, XCB_ATOM_STRING, 8, strlen(default_name), default_name);
-    }
-    xcb_icccm_get_text_property_reply_wipe(&prop);
-  }
-
-  xcb_get_property_cookie_t name_cookie = xcb_get_property(conn, 0, ev->window, atom_net_wm_name, atom_utf8_string, 0, 1024);
-  xcb_get_property_reply_t *name_reply = xcb_get_property_reply(conn, name_cookie, NULL);
-  if (name_reply) {
-    if (name_reply->value_len == 0) {
-      const char *default_net_name = "Unnamed";
-      xcb_change_property(conn, XCB_PROP_MODE_REPLACE, ev->window, atom_net_wm_name, atom_utf8_string, 8, strlen(default_net_name), default_net_name);
-    }
-    free(name_reply);
-  }
-
-  if (window_is_dock(conn, ev->window)) {
-    uint32_t stack[] = { XCB_STACK_MODE_ABOVE };
-    xcb_configure_window(conn, ev->window, XCB_CONFIG_WINDOW_STACK_MODE, stack);
-    add_to_always_on_top(ev->window);
-    xcb_flush(conn);
-    return;
-  }
-
-  if (window_is_splash(conn, ev->window)) {
-    uint32_t stack[] = { XCB_STACK_MODE_ABOVE };
-    xcb_configure_window(conn, ev->window, XCB_CONFIG_WINDOW_STACK_MODE, stack);
-    xcb_flush(conn);
-    return;
-  }
-
-  set_input_focus(conn, ev->window);
-  for (int i = 0; i < always_on_top_count; i++) {
-    uint32_t stack_values[] = { XCB_STACK_MODE_ABOVE };
-    xcb_configure_window(conn, always_on_top_windows[i], XCB_CONFIG_WINDOW_STACK_MODE, stack_values);
-  }
-  xcb_flush(conn);
-}
-
-static void handle_focus_in(xcb_connection_t *conn, xcb_focus_in_event_t *ev) {
-  if (ev->mode != XCB_NOTIFY_MODE_NORMAL)
-    return;
-
-  if (ev->detail != XCB_NOTIFY_DETAIL_POINTER && ev->detail != XCB_NOTIFY_DETAIL_NONE)
-    return;
-
-  xcb_get_window_attributes_reply_t *attr = xcb_get_window_attributes_reply(conn, xcb_get_window_attributes(conn, ev->event), NULL);
-
-  if (!attr)
-    return;
-
-  if (attr->override_redirect) {
-    free(attr);
-    return;
-  }
-
-  free(attr);
-
-  if (window_is_dock(conn, ev->event) || window_is_splash(conn, ev->event))
-    return;
-
-  set_input_focus(conn, ev->event);
-}
-
-static void handle_focus_out(xcb_connection_t *conn, xcb_focus_out_event_t *ev, xcb_screen_t *screen) {
-  if (ev->event == active_window) {
-    remove_focus(ev->event);
-
-    xcb_window_t new_focus = get_top_focus();
-    if (new_focus != XCB_WINDOW_NONE) {
-      set_input_focus(conn, new_focus);
-    } else {
-      xcb_set_input_focus(conn, XCB_INPUT_FOCUS_POINTER_ROOT, screen->root, XCB_CURRENT_TIME);
-      active_window = XCB_WINDOW_NONE;
-      remove_net_active_window(conn);
-    }
-  }
-  xcb_flush(conn);
-}
-
-static void handle_configure_request(xcb_connection_t *conn, xcb_configure_request_event_t *ev) {
-  uint32_t values[7];
-  uint16_t mask = 0;
-  int i = 0;
-
-  ev->value_mask & XCB_CONFIG_WINDOW_X && (values[i] = ev->x, mask |= XCB_CONFIG_WINDOW_X, i++);
-  ev->value_mask & XCB_CONFIG_WINDOW_Y && (values[i] = ev->y, mask |= XCB_CONFIG_WINDOW_Y, i++);
-  ev->value_mask & XCB_CONFIG_WINDOW_WIDTH && (values[i] = ev->width, mask |= XCB_CONFIG_WINDOW_WIDTH, i++);
-  ev->value_mask & XCB_CONFIG_WINDOW_HEIGHT && (values[i] = ev->height, mask |= XCB_CONFIG_WINDOW_HEIGHT, i++);
-  ev->value_mask & XCB_CONFIG_WINDOW_BORDER_WIDTH && (values[i] = ev->border_width, mask |= XCB_CONFIG_WINDOW_BORDER_WIDTH, i++);
-  ev->value_mask & XCB_CONFIG_WINDOW_SIBLING && (values[i] = ev->sibling, mask |= XCB_CONFIG_WINDOW_SIBLING, i++);
-  ev->value_mask & XCB_CONFIG_WINDOW_STACK_MODE && (values[i] = ev->stack_mode, mask |= XCB_CONFIG_WINDOW_STACK_MODE, i++);
-
-  if (i > 0) {
-    xcb_configure_window(conn, ev->window, mask, values);
-  }
-  xcb_flush(conn);
-}
-
-static int monitor_layout_changed() {
-  if (monitor_count != previous_monitor_count)
-    return 1;
-
-  if (real_total_width != previous_total_width ||
-      real_total_height != previous_total_height)
-    return 1;
-
-  for (int i = 0; i < monitor_count; i++) {
-    if (monitors[i].x != previous_monitors[i].x ||
-        monitors[i].y != previous_monitors[i].y ||
-        monitors[i].width != previous_monitors[i].width ||
-        monitors[i].height != previous_monitors[i].height ||
-        monitors[i].rotation != previous_monitors[i].rotation)
-      return 1;
-  }
-
-  return 0;
-}
-
-static void save_monitor_layout_state() {
-  previous_monitor_count = monitor_count;
-  previous_total_width = real_total_width;
-  previous_total_height = real_total_height;
-
-  for (int i = 0; i < monitor_count; i++)
-    previous_monitors[i] = monitors[i];
-}
-
-static void configure_if_changed(
-  xcb_connection_t *conn,
-  xcb_window_t window,
-  int x,
-  int y,
-  int width,
-  int height
-) {
-  xcb_get_geometry_cookie_t gc = xcb_get_geometry(conn, window);
-  xcb_get_geometry_reply_t *gr = xcb_get_geometry_reply(conn, gc, NULL);
-
-  if (!gr)
-    return;
-
-  if (gr->x != x || gr->y != y || gr->width != width || gr->height != height) {
-    uint32_t values[] = { x, y, width, height };
-    uint16_t mask = XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y | XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT;
-    xcb_configure_window(conn, window, mask, values);
-    send_configure_notify(conn, window, x, y, width, height);
-  }
-
-  free(gr);
-}
-
-static void handle_randr_event(xcb_connection_t *conn, xcb_generic_event_t *event, xcb_screen_t *screen, uint8_t randr_event_base) {
-  uint8_t type = event->response_type & ~0x80;
-
-  if (type == randr_event_base + XCB_RANDR_NOTIFY) {
-    xcb_randr_notify_event_t *re = (xcb_randr_notify_event_t *)event;
-    if (re->subCode != XCB_RANDR_NOTIFY_CRTC_CHANGE && re->subCode != XCB_RANDR_NOTIFY_OUTPUT_CHANGE && re->subCode != XCB_RANDR_NOTIFY_OUTPUT_PROPERTY)
-      return;
-  } else if (type != randr_event_base + XCB_RANDR_SCREEN_CHANGE_NOTIFY) {
-    return;
-  }
-
-  query_xrandr(conn, screen);
-
-  if (real_total_width <= 0 || real_total_height <= 0)
-    return;
-
-  if (!monitor_layout_changed())
-    return;
-
-  total_width = real_total_width;
-  total_height = real_total_height;
-  adjust_windows_within_bounds(conn, screen);
-
-  for (int i = 0; i < fullscreen_count; i++) {
-    xcb_window_t window = fs_windows[i].window;
-    if (fs_windows[i].has_monitors) {
-      int x1, y1, x2, y2;
-      if (calculate_fullscreen_geometry_names(fs_windows[i].monitor_output_names, &x1, &y1, &x2, &y2) == 0) {
-        int width = x2 - x1;
-        int height = y2 - y1;
-        configure_if_changed(conn, window, x1, y1, width, height);
-      } else {
-        configure_if_changed(conn, window, 0, 0, total_width, total_height);
-      }
-
-    } else {
-      configure_if_changed(conn, window, 0, 0, total_width, total_height);
-    }
-  }
-
-  for (int i = 0; i < fullscreen_count; i++) {
-    uint32_t stack[] = { XCB_STACK_MODE_ABOVE };
-    xcb_configure_window(conn, fs_windows[i].window, XCB_CONFIG_WINDOW_STACK_MODE, stack);
-  }
-  for (int i = 0; i < always_on_top_count; i++) {
-    uint32_t stack[] = { XCB_STACK_MODE_ABOVE };
-    xcb_configure_window(conn, always_on_top_windows[i], XCB_CONFIG_WINDOW_STACK_MODE, stack);
-  }
-
-  set_wallpaper(conn, screen);
-  update_touch_devices(conn);
-  save_monitor_layout_state();
-  xcb_flush(conn);
-}
-
-static void select_xinput_events(xcb_connection_t *conn, xcb_window_t window) {
-  uint32_t mask = XCB_INPUT_XI_EVENT_MASK_HIERARCHY;
-  xcb_input_event_mask_t *evmask;
-  size_t mask_size = sizeof(uint32_t) * 1;
-  size_t evmask_size = sizeof(xcb_input_event_mask_t) + mask_size;
-  evmask = malloc(evmask_size);
-  evmask->deviceid = XCB_INPUT_DEVICE_ALL;
-  evmask->mask_len = 1;
-  uint32_t *mask_data = (uint32_t *)(evmask + 1);
-  mask_data[0] = mask;
-  xcb_input_xi_select_events(conn, window, 1, evmask);
-  free(evmask);
-}
-
-static void handle_xi_hierarchy_event(xcb_connection_t *conn, xcb_input_hierarchy_event_t *event) {
-  if (event->flags & (XCB_INPUT_HIERARCHY_MASK_SLAVE_ADDED | XCB_INPUT_HIERARCHY_MASK_SLAVE_REMOVED | XCB_INPUT_HIERARCHY_MASK_DEVICE_ENABLED))
-    update_touch_devices(conn);
-}
-
-static void initial_randr_apply(xcb_connection_t *conn, xcb_screen_t *screen) {
-  query_xrandr(conn, screen);
-  adjust_windows_within_bounds(conn, screen);
-
-  uint32_t none = XCB_NONE;
-  xcb_change_window_attributes(conn, screen->root, XCB_CW_BACK_PIXMAP, &none);
-  xcb_clear_area(conn, 0, screen->root, 0, 0, (uint16_t)total_width, (uint16_t)total_height);
-  const char *home = getenv("HOME");
-  char path[1024];
-  snprintf(path, sizeof(path), "%s/.sinwm.png", home);
-  load_wallpaper(conn, screen, path);
-  set_wallpaper(conn, screen);
-  update_touch_devices(conn);
-
-  xcb_flush(conn);
-}
-
-int main() {
-  xcb_connection_t *conn = xcb_connect(NULL, NULL);
+int main(void) {
+  conn = xcb_connect(NULL, NULL);
   if (xcb_connection_has_error(conn)) {
-    fprintf(stderr, "Unable to connect to the X server\n");
-    fflush(stderr);
+    LOG("Unable to connect to the X server");
     return -1;
   }
+  screen = xcb_setup_roots_iterator(xcb_get_setup(conn)).data;
+  root = screen->root;
 
-  xcb_screen_iterator_t iter = xcb_setup_roots_iterator(xcb_get_setup(conn));
-  xcb_screen_t *screen = iter.data;
-  uint32_t event_mask = XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT
-                      | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY
-                      | XCB_EVENT_MASK_PROPERTY_CHANGE
-                      | XCB_EVENT_MASK_STRUCTURE_NOTIFY
-                      | XCB_EVENT_MASK_FOCUS_CHANGE
-                      | XCB_EVENT_MASK_EXPOSURE;
-  xcb_void_cookie_t cookie = xcb_change_window_attributes_checked(conn, screen->root, XCB_CW_EVENT_MASK, &event_mask);
-  xcb_generic_error_t *error = xcb_request_check(conn, cookie);
+  uint32_t mask = XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY | XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_FOCUS_CHANGE;
+  xcb_generic_error_t *error = xcb_request_check(conn, xcb_change_window_attributes_checked(conn, root, XCB_CW_EVENT_MASK, &mask));
   if (error) {
-    fprintf(stderr, "Another window manager is already running (error code %d).\n", error->error_code);
-    fflush(stderr);
+    LOG("Another window manager is already running (error code %d).", error->error_code);
     free(error);
     xcb_disconnect(conn);
     return -1;
   }
 
-  const xcb_query_extension_reply_t *randr_reply = xcb_get_extension_data(conn, &xcb_randr_id);
-  if (!randr_reply || !randr_reply->present) {
-    fprintf(stderr, "RandR extension is not available.\n");
-    fflush(stderr);
+  xcb_randr_query_version_reply_t *v = extension_present(&xcb_randr_id)
+    ? xcb_randr_query_version_reply(conn, xcb_randr_query_version(conn, 1, 5), NULL) : NULL;
+  if (!v || v->major_version < 1 || (v->major_version == 1 && v->minor_version < 5)) {
+    LOG("RandR 1.5 or newer is required.");
+    free(v);
     xcb_disconnect(conn);
     return -1;
   }
-  uint8_t randr_event_base = randr_reply->first_event;
-  xcb_randr_select_input(conn, screen->root, XCB_RANDR_NOTIFY_MASK_SCREEN_CHANGE | XCB_RANDR_NOTIFY_MASK_CRTC_CHANGE | XCB_RANDR_NOTIFY_MASK_OUTPUT_CHANGE);
+  free(v);
+  randr_event_base = xcb_get_extension_data(conn, &xcb_randr_id)->first_event;
+  xcb_randr_select_input(conn, root, XCB_RANDR_NOTIFY_MASK_SCREEN_CHANGE | XCB_RANDR_NOTIFY_MASK_CRTC_CHANGE | XCB_RANDR_NOTIFY_MASK_OUTPUT_CHANGE);
+
+  setup();
+
+  const char *home = getenv("HOME");
+  char path[1024];
+  snprintf(path, sizeof(path), "%s/.sinwm.png", home ? home : "");
+  watch_wallpaper(path);
+  load_wallpaper(path);
+
+  query_monitors();
+  adopt_existing_windows();
+  apply_layout();
+  remember_settled_layout();
   xcb_flush(conn);
 
-  setup_atoms(conn);
-  setup_ewmh(conn, screen);
-
-  initial_randr_apply(conn, screen);
-  handle_randr_event(conn, &(xcb_generic_event_t){ .response_type = randr_event_base + XCB_RANDR_SCREEN_CHANGE_NOTIFY }, screen, randr_event_base);
-
-  xcb_cursor_t blank_cursor = create_blank_cursor(conn, screen);
-  uint32_t cursors[] = {blank_cursor};
-  xcb_change_window_attributes(conn, screen->root, XCB_CW_CURSOR, cursors);
-
-  const xcb_query_extension_reply_t *xinput_reply = xcb_get_extension_data(conn, &xcb_input_id);
-  if (!xinput_reply || !xinput_reply->present) {
-    fprintf(stderr, "XInput extension is not available.\n");
-    fflush(stderr);
-    xcb_disconnect(conn);
-    return -1;
-  }
-  uint8_t xinput_opcode = xinput_reply->major_opcode;
-  select_xinput_events(conn, screen->root);
-
-  xcb_flush(conn);
-
-  xcb_generic_event_t *event;
-  while ((event = xcb_wait_for_event(conn))) {
-    uint8_t type = event->response_type & ~0x80;
-
-    if (type == randr_event_base + XCB_RANDR_SCREEN_CHANGE_NOTIFY) {
-      handle_randr_event(conn, event, screen, randr_event_base);
-    } else if (type == randr_event_base + XCB_RANDR_NOTIFY) {
-      xcb_randr_notify_event_t *re = (xcb_randr_notify_event_t *)event;
-      if (re->subCode == XCB_RANDR_NOTIFY_CRTC_CHANGE || re->subCode == XCB_RANDR_NOTIFY_OUTPUT_CHANGE || re->subCode == XCB_RANDR_NOTIFY_OUTPUT_PROPERTY) {
-        handle_randr_event(conn, event, screen, randr_event_base);
-      }
-    } else if (type == XCB_GE_GENERIC) {
-      xcb_ge_generic_event_t *ge = (xcb_ge_generic_event_t *)event;
-      if (ge->extension == xinput_opcode && ge->event_type == XCB_INPUT_HIERARCHY)
-        handle_xi_hierarchy_event(conn, (xcb_input_hierarchy_event_t *)event);
-    } else {
-      if (type == XCB_MAP_REQUEST) handle_map_request(conn, (xcb_map_request_event_t *)event);
-      if (type == XCB_CONFIGURE_REQUEST) handle_configure_request(conn, (xcb_configure_request_event_t *)event);
-      if (type == XCB_CLIENT_MESSAGE) handle_client_message(conn, (xcb_client_message_event_t *)event, screen);
-      if (type == XCB_DESTROY_NOTIFY) handle_destroy_notify(conn, (xcb_destroy_notify_event_t *)event, screen);
-      if (type == XCB_FOCUS_IN) handle_focus_in(conn, (xcb_focus_in_event_t *)event);
-      if (type == XCB_FOCUS_OUT) handle_focus_out(conn, (xcb_focus_out_event_t *)event, screen);
-      if (type == XCB_EXPOSE) set_wallpaper(conn, screen);
-    }
-    free(event);
+  xcb_generic_event_t *ev;
+  while ((ev = wait_for_event())) {
+    handle_event(ev);
+    free(ev);
+    xcb_flush(conn);
   }
 
-  if (active_window != XCB_WINDOW_NONE)
-    remove_net_active_window(conn);
-
-  if (pixmap != XCB_PIXMAP_NONE) {
-    xcb_free_pixmap(conn, pixmap);
-    pixmap = XCB_PIXMAP_NONE;
+  LOG("X connection closed");
+  if (!xcb_connection_has_error(conn)) {
+    xcb_delete_property(conn, root, atoms[NET_ACTIVE_WINDOW]);
+    xcb_delete_property(conn, root, atoms[XROOTPMAP_ID]);
+    xcb_delete_property(conn, root, atoms[ESETROOT_PMAP_ID]);
+    if (root_pixmap != XCB_PIXMAP_NONE)
+      xcb_free_pixmap(conn, root_pixmap);
+    if (wallpaper_pixmap != XCB_PIXMAP_NONE)
+      xcb_free_pixmap(conn, wallpaper_pixmap);
+    xcb_destroy_window(conn, support_window);
+    xcb_flush(conn);
   }
-
-  if (wm_support_window != XCB_WINDOW_NONE)
-    xcb_destroy_window(conn, wm_support_window);
-
-  xcb_free_cursor(conn, blank_cursor);
-
-  xcb_flush(conn);
+  if (wallpaper_fd >= 0)
+    close(wallpaper_fd);
   xcb_disconnect(conn);
   return 0;
 }
