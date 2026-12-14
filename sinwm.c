@@ -124,7 +124,7 @@ static monitor_t previous_monitors[MAX_MONITORS];
 static int previous_monitor_count = -1;
 static int desktop_width = 0, desktop_height = 0;
 
-static xcb_pixmap_t wallpaper_pixmap = XCB_PIXMAP_NONE;
+static uint8_t *wallpaper_pixels = NULL;
 static xcb_pixmap_t root_pixmap = XCB_PIXMAP_NONE;
 static int wallpaper_width = 0, wallpaper_height = 0;
 static char wallpaper_path[1024];
@@ -754,38 +754,160 @@ static int load_wallpaper(const char *path) {
     return 0;
   }
 
-  int width = img.width, height = img.height;
-  for (size_t i = 0; i < (size_t)width * height; i++)
-    pixels[i * 4 + (lsb ? 3 : 0)] = 0xFF;
-
-  if (wallpaper_pixmap != XCB_PIXMAP_NONE)
-    xcb_free_pixmap(conn, wallpaper_pixmap);
-  wallpaper_pixmap = xcb_generate_id(conn);
-  xcb_create_pixmap(conn, screen->root_depth, wallpaper_pixmap, root, width, height);
-
-  xcb_gcontext_t gc = xcb_generate_id(conn);
-  xcb_create_gc(conn, gc, wallpaper_pixmap, 0, NULL);
-  uint32_t stride = width * 4;
-  uint32_t max_bytes = xcb_get_maximum_request_length(conn) * 4;
-  int rows = max_bytes > 64 + stride ? (int)((max_bytes - 64) / stride) : 1;
-  for (int y = 0; y < height; y += rows) {
-    int n = height - y < rows ? height - y : rows;
-    xcb_put_image(conn, XCB_IMAGE_FORMAT_Z_PIXMAP, wallpaper_pixmap, gc, width, n, 0, y, 0, screen->root_depth, n * stride, pixels + (size_t)y * stride);
+  // flatten transparency onto black so scaling doesn't bleed hidden colors
+  int width = img.width, height = img.height, a = lsb ? 3 : 0;
+  for (size_t i = 0; i < (size_t)width * height; i++) {
+    uint8_t *p = pixels + i * 4;
+    if (p[a] != 0xFF)
+      for (int ch = 0; ch < 4; ch++)
+        if (ch != a)
+          p[ch] = (uint8_t)((p[ch] * p[a] + 127) / 255);
+    p[a] = 0xFF;
   }
-  xcb_free_gc(conn, gc);
-  free(pixels);
   png_image_free(&img);
 
+  free(wallpaper_pixels);
+  wallpaper_pixels = pixels;
   wallpaper_width = width;
   wallpaper_height = height;
   return 1;
+}
+
+typedef struct {
+  int taps;
+  int *index;
+  float *weight;
+} kernel_t;
+
+static void free_kernel(kernel_t *k) {
+  free(k->index);
+  free(k->weight);
+}
+
+// Triangle filter mapping out_len output pixels onto source pixels starting at
+// `start` with `scale` output pixels per source pixel. Widens when shrinking so
+// downscaling averages instead of skipping pixels.
+static int make_kernel(kernel_t *k, int out_len, int in_len, double start, double scale) {
+  double support = scale < 1 ? 1 / scale : 1;
+  k->taps = (int)(support * 2) + 2;
+  k->index = malloc(sizeof(int) * (size_t)out_len * k->taps);
+  k->weight = malloc(sizeof(float) * (size_t)out_len * k->taps);
+  if (!k->index || !k->weight) {
+    free_kernel(k);
+    return 0;
+  }
+
+  for (int o = 0; o < out_len; o++) {
+    double center = start + (o + 0.5) / scale;
+    double lo = center - support;
+    int first = (int)lo - (lo < (int)lo);
+    int *idx = k->index + (size_t)o * k->taps;
+    float *w = k->weight + (size_t)o * k->taps;
+    float sum = 0;
+    for (int t = 0; t < k->taps; t++) {
+      int i = first + t;
+      double d = (i + 0.5 - center) / support;
+      if (d < 0)
+        d = -d;
+      w[t] = d < 1 ? (float)(1 - d) : 0;
+      idx[t] = i < 0 ? 0 : i >= in_len ? in_len - 1 : i;
+      sum += w[t];
+    }
+    for (int t = 0; t < k->taps; t++)
+      w[t] /= sum;
+  }
+  return 1;
+}
+
+static uint8_t clamp_byte(float v) {
+  return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_t)(v + 0.5f);
+}
+
+// Scale the wallpaper to fill dw x dh, cropping the overflow evenly (cover).
+static uint8_t *scale_cover(int dw, int dh) {
+  int sw = wallpaper_width, sh = wallpaper_height;
+  double sx = (double)dw / sw, sy = (double)dh / sh;
+  double scale = sx > sy ? sx : sy;
+  kernel_t kx = { 0 }, ky = { 0 };
+  uint8_t *tmp = NULL, *out = NULL;
+  float *acc = NULL;
+
+  if (!make_kernel(&kx, dw, sw, (sw - dw / scale) / 2, scale) ||
+      !make_kernel(&ky, dh, sh, (sh - dh / scale) / 2, scale))
+    goto done;
+
+  // only the source rows the vertical pass reads get scaled horizontally
+  int row_lo = ky.index[0], row_hi = ky.index[(size_t)dh * ky.taps - 1];
+  int rows = row_hi - row_lo + 1;
+  tmp = malloc((size_t)dw * rows * 4);
+  out = malloc((size_t)dw * dh * 4);
+  acc = malloc(sizeof(float) * (size_t)dw * 4);
+  if (!tmp || !out || !acc) {
+    free(out);
+    out = NULL;
+    goto done;
+  }
+
+  for (int y = 0; y < rows; y++) {
+    const uint8_t *in = wallpaper_pixels + (size_t)(row_lo + y) * sw * 4;
+    uint8_t *line = tmp + (size_t)y * dw * 4;
+    for (int x = 0; x < dw; x++) {
+      const int *idx = kx.index + (size_t)x * kx.taps;
+      const float *w = kx.weight + (size_t)x * kx.taps;
+      float c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+      for (int t = 0; t < kx.taps; t++) {
+        const uint8_t *p = in + (size_t)idx[t] * 4;
+        c0 += w[t] * p[0];
+        c1 += w[t] * p[1];
+        c2 += w[t] * p[2];
+        c3 += w[t] * p[3];
+      }
+      line[x * 4] = clamp_byte(c0);
+      line[x * 4 + 1] = clamp_byte(c1);
+      line[x * 4 + 2] = clamp_byte(c2);
+      line[x * 4 + 3] = clamp_byte(c3);
+    }
+  }
+
+  for (int y = 0; y < dh; y++) {
+    const int *idx = ky.index + (size_t)y * ky.taps;
+    const float *w = ky.weight + (size_t)y * ky.taps;
+    memset(acc, 0, sizeof(float) * (size_t)dw * 4);
+    for (int t = 0; t < ky.taps; t++) {
+      if (w[t] == 0)
+        continue;
+      const uint8_t *line = tmp + (size_t)(idx[t] - row_lo) * dw * 4;
+      for (int i = 0; i < dw * 4; i++)
+        acc[i] += w[t] * line[i];
+    }
+    uint8_t *o = out + (size_t)y * dw * 4;
+    for (int i = 0; i < dw * 4; i++)
+      o[i] = clamp_byte(acc[i]);
+  }
+
+done:
+  free(acc);
+  free(tmp);
+  free_kernel(&kx);
+  free_kernel(&ky);
+  return out;
+}
+
+static void put_pixels(xcb_drawable_t d, xcb_gcontext_t gc, int x, int y, int width, int height, const uint8_t *pixels) {
+  uint32_t stride = width * 4;
+  uint32_t max_bytes = xcb_get_maximum_request_length(conn) * 4;
+  int rows = max_bytes > 64 + stride ? (int)((max_bytes - 64) / stride) : 1;
+  for (int row = 0; row < height; row += rows) {
+    int n = height - row < rows ? height - row : rows;
+    xcb_put_image(conn, XCB_IMAGE_FORMAT_Z_PIXMAP, d, gc, width, n, x, y + row, 0, screen->root_depth, n * stride, pixels + (size_t)row * stride);
+  }
 }
 
 static void draw_wallpaper(void) {
   if (monitor_count == 0 || desktop_width <= 0 || desktop_height <= 0)
     return;
 
-  if (wallpaper_pixmap == XCB_PIXMAP_NONE) {
+  if (!wallpaper_pixels) {
     xcb_change_window_attributes(conn, root, XCB_CW_BACK_PIXEL, &screen->black_pixel);
     xcb_clear_area(conn, 0, root, 0, 0, 0, 0);
     return;
@@ -799,11 +921,13 @@ static void draw_wallpaper(void) {
 
   for (int i = 0; i < monitor_count; i++) {
     monitor_t *m = &monitors[i];
-    int dx = (m->width - wallpaper_width) / 2, sx = 0, w = wallpaper_width;
-    int dy = (m->height - wallpaper_height) / 2, sy = 0, h = wallpaper_height;
-    if (dx < 0) { sx = -dx; dx = 0; w = m->width; }
-    if (dy < 0) { sy = -dy; dy = 0; h = m->height; }
-    xcb_copy_area(conn, wallpaper_pixmap, background, gc, sx, sy, m->x + dx, m->y + dy, w, h);
+    uint8_t *scaled = scale_cover(m->width, m->height);
+    if (!scaled) {
+      LOG("Out of memory scaling wallpaper for %s", m->ports[0]);
+      continue;
+    }
+    put_pixels(background, gc, m->x, m->y, m->width, m->height, scaled);
+    free(scaled);
   }
   xcb_free_gc(conn, gc);
 
@@ -1364,13 +1488,12 @@ int main(void) {
     xcb_delete_property(conn, root, atoms[ESETROOT_PMAP_ID]);
     if (root_pixmap != XCB_PIXMAP_NONE)
       xcb_free_pixmap(conn, root_pixmap);
-    if (wallpaper_pixmap != XCB_PIXMAP_NONE)
-      xcb_free_pixmap(conn, wallpaper_pixmap);
     xcb_destroy_window(conn, support_window);
     xcb_flush(conn);
   }
   if (wallpaper_fd >= 0)
     close(wallpaper_fd);
+  free(wallpaper_pixels);
   xcb_disconnect(conn);
   return 0;
 }
